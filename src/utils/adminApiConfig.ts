@@ -2427,12 +2427,26 @@ export function evaluateClientAccessState(params: {
           String(r.account_status || r.status || '').trim().toUpperCase() === 'SELF_DELETED')
     );
 
+  const blockRulesMatch =
+    !isOwnerUser &&
+    !isRecentLogin &&
+    isBlockedByMasterRules({
+      session,
+      clientDeviceId,
+      masterCfg,
+    });
+
   const accountRemovedByAdmin = Boolean(
     !isOwnerUser &&
       !isRecentLogin &&
-      (isRowAdminDeleted(matchedUser) ||
+      (blockRulesMatch ||
+        Boolean(blockedAnyRecord) ||
+        isRowAdminDeleted(matchedUser) ||
         isRowAdminDeleted(matchedClientUser) ||
-        (!matchedUser && !matchedClientUser && isRowAdminDeleted(matchedSub)))
+        (!matchedUser && !matchedClientUser && isRowAdminDeleted(matchedSub)) ||
+        isRowBlocked(matchedUser) ||
+        isRowBlocked(matchedClientUser) ||
+        isRowBlocked(matchedSub))
   );
 
   const isSelfDeleted = Boolean(
@@ -4558,6 +4572,58 @@ export async function callSupabaseProxyWithRetry(params: {
     }
   }
   return lastRes;
+}
+
+export function isBlockedByMasterRules(params: {
+  session?: ClientAuthSession | null;
+  clientDeviceId?: string;
+  masterCfg?: Record<string, any>;
+}): boolean {
+  const { session, clientDeviceId, masterCfg } = params;
+  if (!masterCfg || typeof masterCfg !== 'object') return false;
+  const rulesRaw =
+    masterCfg.blocked_rules_v1 ||
+    masterCfg.blockedRules ||
+    masterCfg.blocked_rules ||
+    masterCfg.blockedList ||
+    masterCfg.blocklist;
+  if (!rulesRaw) return false;
+  const ruleList = Array.isArray(rulesRaw)
+    ? rulesRaw
+    : typeof rulesRaw === 'object'
+    ? Object.values(rulesRaw)
+    : [];
+  if (ruleList.length === 0) return false;
+
+  const targetDev = String(session?.deviceId || clientDeviceId || '').trim();
+  const targetEmail = String(session?.email || '').trim().toLowerCase();
+  const targetPhone = normalizePhoneDigits(session?.phone || '');
+  const targetCnic = normalizeCnicDigits(session?.cnic || '');
+
+  return ruleList.some((r: any) => {
+    if (!r) return false;
+    if (typeof r === 'string') {
+      const val = r.trim().toLowerCase();
+      return (
+        (targetEmail && val === targetEmail) ||
+        (targetPhone && val === targetPhone) ||
+        (targetDev && val === targetDev)
+      );
+    }
+    if (typeof r === 'object') {
+      const rDev = String(r.device_id || r.deviceId || '').trim();
+      const rEmail = String(r.email || '').trim().toLowerCase();
+      const rPhone = normalizePhoneDigits(r.phone || '');
+      const rCnic = normalizeCnicDigits(r.cnic || '');
+      return (
+        (targetDev && rDev && rDev === targetDev) ||
+        (targetEmail && rEmail && rEmail === targetEmail) ||
+        (targetPhone && rPhone && rPhone === targetPhone) ||
+        (targetCnic && rCnic && rCnic === targetCnic)
+      );
+    }
+    return false;
+  });
 }
 
 

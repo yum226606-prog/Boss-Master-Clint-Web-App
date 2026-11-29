@@ -1999,6 +1999,8 @@ export default function App() {
       if (
         !telemetryThrottled &&
         activeSession?.verified &&
+        !evaluated.accountRemovedByAdmin &&
+        evaluated.status !== 'BLOCKED' &&
         !activeSession.deviceId.startsWith('RESET_') &&
         typeof navigator !== 'undefined' &&
         navigator.onLine !== false

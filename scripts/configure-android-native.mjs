@@ -192,3 +192,21 @@ public class MainActivity extends BridgeActivity {
 fs.mkdirSync(path.dirname(mainActivityPath), { recursive: true });
 fs.writeFileSync(mainActivityPath, mainActivityJava, 'utf8');
 console.log('Updated MainActivity.java with native permissions and BridgeWebChromeClient.');
+
+const buildGradlePath = path.join(root, 'android', 'app', 'build.gradle');
+if (fs.existsSync(buildGradlePath)) {
+  let gradleContent = fs.readFileSync(buildGradlePath, 'utf8');
+  if (gradleContent.includes('versionCode') && gradleContent.includes('versionName')) {
+    gradleContent = gradleContent.replace(
+      /versionCode\s+\d+/,
+      'versionCode System.getenv("GITHUB_RUN_NUMBER")?.toInteger() ?: 100'
+    );
+    gradleContent = gradleContent.replace(
+      /versionName\s+"[^"]*"/,
+      'versionName "2.1." + (System.getenv("GITHUB_RUN_NUMBER") ?: "0")'
+    );
+    fs.writeFileSync(buildGradlePath, gradleContent, 'utf8');
+    console.log('Updated android/app/build.gradle with dynamic versionCode and versionName.');
+  }
+}
+

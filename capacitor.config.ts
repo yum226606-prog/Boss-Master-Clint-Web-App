@@ -3,9 +3,14 @@ const config = {
   appName: 'BOSS Aluminium',
   webDir: 'dist',
   server: {
-    url: 'https://boss-master-clint-web-app.vercel.app/',
+    url: 'https://boss-master-clint-web-app.vercel.app',
     cleartext: false,
     androidScheme: 'https',
+    allowNavigation: [
+      'boss-master-clint-web-app.vercel.app',
+      '*.supabase.co',
+      '*.googleapis.com',
+    ],
   },
   android: {
     allowMixedContent: false,
