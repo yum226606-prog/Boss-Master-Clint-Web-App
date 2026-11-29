@@ -88,6 +88,7 @@ import {
   clearAuthSession,
   clearBiometricBinding,
   clearLastActiveAtMs,
+  clearStaleLocalSessionCache,
   ClientAuthSession,
   collectAndSyncUserTelemetryToSupabase,
   evaluateClientAccessState,
@@ -107,6 +108,7 @@ import {
   performCleanSupabaseAndStorageSignOut,
   requestAndSaveGpsLocation,
   sanitizeImageUrl,
+  saveActiveSessionToken,
   saveAuthSession,
   saveCachedMasterEngineConfig,
   saveLastActiveAtMs,
@@ -1094,6 +1096,7 @@ export default function App() {
   const syncedUserIdRef = useRef<string>('');
   const lastTelemetrySyncAtRef = useRef<number>(0);
   const inFlightManualSyncsCountRef = useRef<number>(0);
+  const loginGracePeriodUntilRef = useRef<number>(0);
 
   const syncFromSupabase = async (options?: {
     forceRates?: boolean;
@@ -1730,7 +1733,40 @@ export default function App() {
       }
       setUserLockedTabs(userLevelLockedTabs);
 
-      if (evaluated.sessionConflict) {
+      const isRecentLogin =
+        (activeSession?.loggedInAt ? Date.now() - Number(activeSession.loggedInAt) < 15000 : false) ||
+        Date.now() < loginGracePeriodUntilRef.current;
+
+      const cloudSessionToken = String(
+        evaluated.matchedUser?.active_session_token ||
+          evaluated.matchedClientUser?.active_session_token ||
+          ''
+      ).trim();
+      const localSessionToken = String(
+        activeSession?.activeSessionToken || loadActiveSessionToken() || ''
+      ).trim();
+
+      // Single-Device Session Mismatch: agar cloudUser.active_session_token khali/null ho to local token cloud par save kar do
+      if (localSessionToken && (!cloudSessionToken || isRecentLogin)) {
+        const patchFilter = `device_id=eq.${encodeURIComponent(activeSession?.deviceId || clientDeviceId)}`;
+        callSupabaseProxy({
+          table: 'users',
+          method: 'PATCH',
+          query: patchFilter,
+          payload: { active_session_token: localSessionToken },
+          timeoutMs: 6000,
+        }).catch(() => null);
+        callSupabaseProxy({
+          table: 'client_users',
+          method: 'PATCH',
+          query: patchFilter,
+          payload: { active_session_token: localSessionToken },
+          timeoutMs: 6000,
+        }).catch(() => null);
+      }
+
+      // Sirf tab session conflict logout karo jab cloud par koi *different* non-empty token kisi doosri device se set hua ho aur login ko 15s guzar chuke hon
+      if (evaluated.sessionConflict && !isRecentLogin) {
         await triggerSessionConflictLogout();
         return false;
       }
@@ -1745,23 +1781,24 @@ export default function App() {
           })
       );
 
-      // Auto-Logout if Admin deleted user record (0 rows online in users & client_users) OR marked is_deleted / DELETED / SELF_DELETED
+      // Auto-Logout ONLY if Admin explicitly marked is_deleted === true or is_blocked === true
+      // (NEVER on empty query, null cloudUser, or slow network)
       const cloudConfirmsAccountRemoved = Boolean(
         !isOwnerAccount &&
           activeSession?.verified &&
+          !isRecentLogin &&
           typeof navigator !== 'undefined' &&
           navigator.onLine !== false &&
           (evaluated.accountRemovedByAdmin ||
             evaluated.isSelfDeleted ||
-            (usersRes.ok &&
-              clientUsersRes.ok &&
-              !evaluated.matchedUser &&
-              !evaluated.matchedClientUser))
+            evaluated.status === 'BLOCKED')
       );
 
       if (cloudConfirmsAccountRemoved) {
         await triggerAccountRemovedLogout(
-          evaluated.isSelfDeleted
+          evaluated.status === 'BLOCKED'
+            ? evaluated.reason || 'Account suspended by Admin.'
+            : evaluated.isSelfDeleted
             ? 'Aapka account delete ho chuka hai. Dobara access ke liye Signup karein.'
             : evaluated.accountRemovedReason ||
                 'Your account was removed by Admin. Please register again.'
@@ -1769,7 +1806,10 @@ export default function App() {
         return false;
       }
 
-      if (evaluated.forceResetLogout && !isOwnerAccount) {
+      if (evaluated.forceResetLogout && !isOwnerAccount && !isRecentLogin) {
+        syncedUserIdRef.current = '';
+        loginGracePeriodUntilRef.current = 0;
+        clearStaleLocalSessionCache({ clearBiometric: true });
         clearLastActiveAtMs();
         clearInitialSyncCompletedFlag();
         try {
@@ -1777,7 +1817,7 @@ export default function App() {
         } catch {}
         setUserLockedTabs({});
         markUserOfflineInSupabase(clientDeviceId);
-        await performCleanSupabaseAndStorageSignOut(true);
+        await performCleanSupabaseAndStorageSignOut(false);
         setAuthSession(null);
         setIsSubscriptionExpired(false);
         setAuthNotice(
@@ -1936,13 +1976,16 @@ export default function App() {
   };
 
   const triggerSessionConflictLogout = async () => {
+    syncedUserIdRef.current = '';
+    loginGracePeriodUntilRef.current = 0;
+    clearStaleLocalSessionCache({ clearBiometric: false });
     clearLastActiveAtMs();
     clearInitialSyncCompletedFlag();
     try {
       localStorage.removeItem(USER_LOCKED_TABS_KEY);
     } catch {}
     setUserLockedTabs({});
-    await performCleanSupabaseAndStorageSignOut(true);
+    await performCleanSupabaseAndStorageSignOut(false);
     setAuthSession(null);
     setIsSubscriptionExpired(false);
     setCloudAccessInfo({
@@ -1957,6 +2000,9 @@ export default function App() {
   };
 
   const triggerAccountRemovedLogout = async (noticeMessage: string) => {
+    syncedUserIdRef.current = '';
+    loginGracePeriodUntilRef.current = 0;
+    clearStaleLocalSessionCache({ clearBiometric: true });
     clearLastActiveAtMs();
     clearInitialSyncCompletedFlag();
     clearBiometricBinding();
@@ -1964,7 +2010,7 @@ export default function App() {
       localStorage.removeItem(USER_LOCKED_TABS_KEY);
     } catch {}
     setUserLockedTabs({});
-    await performCleanSupabaseAndStorageSignOut(true);
+    await performCleanSupabaseAndStorageSignOut(false);
     setAuthSession(null);
     setIsSubscriptionExpired(false);
     setCloudAccessInfo({
@@ -2006,6 +2052,11 @@ export default function App() {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
     const activeSess = sessionOverride !== undefined ? sessionOverride : authSession;
     if (!activeSess?.verified) return true;
+    const isRecentLogin =
+      (activeSess.loggedInAt ? Date.now() - Number(activeSess.loggedInAt) < 15000 : false) ||
+      Date.now() < loginGracePeriodUntilRef.current;
+    if (isRecentLogin) return true;
+
     const localToken = String(
       activeSess.activeSessionToken || loadActiveSessionToken() || ''
     ).trim();
@@ -2054,24 +2105,54 @@ export default function App() {
         subsList: [],
         masterCfg: masterCfgCached,
       });
+
+      // Admin-Deleted Auto-Logout sirf tab trigger ho jab Supabase se explicit is_deleted === true ya is_blocked === true return ho
+      // (agar cloudUser temporarily null / empty array aaye ya network slow ho to user ko kabhi logout mat karo!)
       if (
         !isOwner &&
+        !isRecentLogin &&
         (evalRes.accountRemovedByAdmin ||
           evalRes.isSelfDeleted ||
-          (usersRes.ok &&
-            clientUsersRes.ok &&
-            !evalRes.matchedUser &&
-            !evalRes.matchedClientUser))
+          evalRes.status === 'BLOCKED')
       ) {
         await triggerAccountRemovedLogout(
-          evalRes.isSelfDeleted
+          evalRes.status === 'BLOCKED'
+            ? evalRes.reason || 'Account suspended by Admin.'
+            : evalRes.isSelfDeleted
             ? 'Aapka account delete ho chuka hai. Dobara access ke liye Signup karein.'
             : evalRes.accountRemovedReason ||
                 'Your account was removed by Admin. Please register again.'
         );
         return false;
       }
-      if (localToken && evalRes.sessionConflict) {
+
+      const cloudToken = String(
+        evalRes.matchedUser?.active_session_token ||
+          evalRes.matchedClientUser?.active_session_token ||
+          ''
+      ).trim();
+
+      // Single-Device Session Mismatch: agar cloudUser.active_session_token khali/null ho to local token ko cloud par save kar do
+      if (!cloudToken && localToken) {
+        const devFilter = `device_id=eq.${encodeURIComponent(activeSess.deviceId || clientDeviceId)}`;
+        callSupabaseProxy({
+          table: 'users',
+          method: 'PATCH',
+          query: devFilter,
+          payload: { active_session_token: localToken },
+          timeoutMs: 5000,
+        }).catch(() => null);
+        callSupabaseProxy({
+          table: 'client_users',
+          method: 'PATCH',
+          query: devFilter,
+          payload: { active_session_token: localToken },
+          timeoutMs: 5000,
+        }).catch(() => null);
+      }
+
+      // Sirf tab logout karo jab cloud par koi *different* non-empty active_session_token kisi doosri device se set hua ho
+      if (localToken && evalRes.sessionConflict && !isRecentLogin) {
         await triggerSessionConflictLogout();
         return false;
       }
@@ -2453,9 +2534,13 @@ export default function App() {
   };
 
   const handleAuthenticated = async (session: ClientAuthSession) => {
+    loginGracePeriodUntilRef.current = Date.now() + 15000;
     setManualLoggedOut(false);
     setClientDeviceId(session.deviceId);
     saveAuthSession(session);
+    if (session.activeSessionToken) {
+      saveActiveSessionToken(session.activeSessionToken);
+    }
     saveLastActiveAtMs(Date.now());
     setAuthSession(session);
     setAuthNotice(null);
@@ -2964,6 +3049,9 @@ export default function App() {
         (hasInitialSyncCompletedForDevice(existingSession.deviceId) || hasLocalSyncEvidence)
     );
     if (existingSession?.verified && !isManualLoggedOut()) {
+      if (existingSession.loggedInAt && Date.now() - Number(existingSession.loggedInAt) < 15000) {
+        loginGracePeriodUntilRef.current = Number(existingSession.loggedInAt) + 15000;
+      }
       if (typeof navigator === 'undefined' || navigator.onLine !== false) {
         if (syncedUserIdRef.current !== existingUserKey) {
           syncedUserIdRef.current = existingUserKey;

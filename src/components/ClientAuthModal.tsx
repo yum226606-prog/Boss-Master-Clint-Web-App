@@ -1254,6 +1254,8 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       const now = serverNowMs > 0 ? serverNowMs : getEffectiveServerNowMs() || Date.now();
       const nowIso = new Date(now).toISOString();
       const sessionToken = generateActiveSessionToken();
+      setManualLoggedOut(false);
+      saveActiveSessionToken(sessionToken);
       const userRole = resolveUserRole({ email: gEmail, masterCfg });
       const recordUuid = generateSafeUUID();
       const resolvedGpsAddress = gps?.address || gps?.city || '';
@@ -1379,6 +1381,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         return;
       }
 
+      setManualLoggedOut(false);
       saveActiveSessionToken(sessionToken);
 
       const session: ClientAuthSession = {
@@ -1825,6 +1828,8 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
       // Case 2: Google user signup — carry forward expired trial if Phone/CNIC/Email/Device/MAC/SELF_DELETED matched!
       const sessionToken = generateActiveSessionToken();
+      setManualLoggedOut(false);
+      saveActiveSessionToken(sessionToken);
       const userRole = resolveUserRole({
         email: gEmail,
         phone: cleanPhone,
@@ -2096,6 +2101,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         });
       }
 
+      setManualLoggedOut(false);
       saveActiveSessionToken(sessionToken);
 
       const session: ClientAuthSession = {
@@ -2796,6 +2802,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
     const loginUserFilter = buildRowPatchFilter(matchedUser, fallbackLoginFilter);
     const loginClientFilter = buildRowPatchFilter(matchedClientUser, fallbackLoginFilter || loginUserFilter);
     const loginSubFilter = buildRowPatchFilter(matchedSub, fallbackLoginFilter || loginUserFilter);
+
+    setManualLoggedOut(false);
+    saveActiveSessionToken(sessionToken);
 
     if (!matchedUser && isOwner) {
       const ownerName = String(
@@ -4326,6 +4335,8 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         regPasswordHash || (effectivePlainPassword ? await hashPasswordSha256(regPassword) : '');
       const cleanCompany = regCompany.trim() || `${cleanName} Aluminium & Glass`;
       const sessionToken = generateActiveSessionToken();
+      setManualLoggedOut(false);
+      saveActiveSessionToken(sessionToken);
       const userRole = resolveUserRole({
         email: cleanEmail,
         phone: cleanPhone,
@@ -4624,6 +4635,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         });
       }
 
+      setManualLoggedOut(false);
       saveActiveSessionToken(sessionToken);
 
       const session: ClientAuthSession = {

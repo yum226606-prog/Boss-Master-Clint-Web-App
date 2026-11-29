@@ -375,9 +375,28 @@ function wipeSupabaseAndOAuthTokensFromStorage(storage: Storage | undefined): vo
   }
 }
 
+export function clearStaleLocalSessionCache(options?: { clearBiometric?: boolean }): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+    localStorage.removeItem(ACTIVE_SESSION_TOKEN_KEY);
+    localStorage.removeItem(LAST_ACTIVE_AT_KEY);
+    localStorage.removeItem(MANUAL_LOGGED_OUT_KEY);
+    localStorage.removeItem('boss_user_locked_tabs_v1');
+    localStorage.removeItem('boss_initial_cloud_sync_completed_v1');
+    localStorage.removeItem('boss_pending_registration_draft_v1');
+  } catch {
+    // ignore storage errors
+  }
+  if (options?.clearBiometric !== false) {
+    clearBiometricBinding();
+  }
+}
+
 export async function performCleanSupabaseAndStorageSignOut(
   markManualLoggedOut = true
 ): Promise<void> {
+  clearStaleLocalSessionCache({ clearBiometric: false });
   if (markManualLoggedOut) {
     setManualLoggedOut(true);
   }
@@ -1799,6 +1818,11 @@ export function evaluateClientAccessState(params: {
     masterCfg,
   } = params;
 
+  const effectiveServerNowMs =
+    params.serverNowMs && params.serverNowMs > 1_600_000_000_000
+      ? params.serverNowMs
+      : getEffectiveServerNowMs();
+
   const usersList = sortRowsByLatestTimestamp(params.usersList || []);
   const clientUsersList = sortRowsByLatestTimestamp(params.clientUsersList || []);
   const subsList = sortRowsByLatestTimestamp(params.subsList || []);
@@ -1890,6 +1914,11 @@ export function evaluateClientAccessState(params: {
   const resetDeviceId = deviceCandidates.find((d) => d.startsWith('RESET_')) || '';
   const cloudDeviceId = resetDeviceId || deviceCandidates[0] || '';
 
+  const nowRef = effectiveServerNowMs || Date.now();
+  const isRecentLogin = session?.loggedInAt
+    ? Math.abs(nowRef - Number(session.loggedInAt)) < 15000
+    : false;
+
   // Single-Device Active Session Check (active_session_token)
   const cloudSessionToken = String(
     matchedUser?.active_session_token || matchedClientUser?.active_session_token || ''
@@ -1899,7 +1928,9 @@ export function evaluateClientAccessState(params: {
   ).trim();
   const sessionConflict = Boolean(
     session &&
+      !isRecentLogin &&
       cloudSessionToken &&
+      localSessionToken &&
       cloudSessionToken !== localSessionToken
   );
 
@@ -1922,12 +1953,22 @@ export function evaluateClientAccessState(params: {
     parseTimestampMs(matchedUac?.forcedLogoutAt)
   );
   const isRemoteForceLogout = Boolean(
-    session && forceLogoutTs > 0 && forceLogoutTs > Number(session.loggedInAt || 0)
+    session &&
+      !isRecentLogin &&
+      forceLogoutTs > 0 &&
+      forceLogoutTs > Number(session.loggedInAt || 0)
   );
-  const forceResetLogout = Boolean((session && resetDeviceId) || isRemoteForceLogout);
+  const isCloudDeviceReset = Boolean(
+    session &&
+      !isRecentLogin &&
+      resetDeviceId &&
+      resetDeviceId !== session.deviceId &&
+      !session.deviceId?.startsWith('RESET_')
+  );
+  const forceResetLogout = Boolean(isCloudDeviceReset || isRemoteForceLogout);
   const forceLogoutReason = isRemoteForceLogout
     ? 'Admin ne aapka session remotely logout kiya hai — dobara Login karein.'
-    : resetDeviceId
+    : isCloudDeviceReset
     ? 'Admin ne aapka Device Reset kiya hai — dobara Login karein.'
     : '';
 
@@ -2172,10 +2213,6 @@ export function evaluateClientAccessState(params: {
       : true;
 
   // Strictly compare against authentic Server Time (never phone's local clock)
-  const effectiveServerNowMs =
-    params.serverNowMs && params.serverNowMs > 1_600_000_000_000
-      ? params.serverNowMs
-      : getEffectiveServerNowMs();
 
   const isRowAdminDeleted = (r: any) =>
     Boolean(
@@ -2197,6 +2234,7 @@ export function evaluateClientAccessState(params: {
 
   const accountRemovedByAdmin = Boolean(
     !isOwnerUser &&
+      !isRecentLogin &&
       (isRowAdminDeleted(matchedUser) ||
         isRowAdminDeleted(matchedClientUser) ||
         (!matchedUser && !matchedClientUser && isRowAdminDeleted(matchedSub)))
@@ -2205,6 +2243,7 @@ export function evaluateClientAccessState(params: {
   const isSelfDeleted = Boolean(
     !isOwnerUser &&
       !isPaidActivated &&
+      !isRecentLogin &&
       (isRowSelfDeleted(matchedUser) || isRowSelfDeleted(matchedClientUser))
   );
 
