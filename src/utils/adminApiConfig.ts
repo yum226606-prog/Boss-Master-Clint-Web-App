@@ -252,13 +252,9 @@ export function clearActiveSessionToken(): void {
   }
 }
 
-export function getOrCreateClientDeviceId(): string {
+export function generateFreshClientDeviceId(): string {
   if (typeof window === 'undefined') return 'DEV-CLIENT-DEFAULT';
   try {
-    const existing = localStorage.getItem(DEVICE_ID_STORAGE_KEY);
-    if (existing && existing.trim() && !existing.startsWith('RESET_')) {
-      return existing.trim();
-    }
     const bytes = new Uint8Array(4);
     if (window.crypto?.getRandomValues) {
       window.crypto.getRandomValues(bytes);
@@ -274,6 +270,29 @@ export function getOrCreateClientDeviceId(): string {
   } catch {
     return 'DEV-' + Math.random().toString(36).substring(2, 10).toUpperCase();
   }
+}
+
+export function getOrCreateClientDeviceId(): string {
+  if (typeof window === 'undefined') return 'DEV-CLIENT-DEFAULT';
+  try {
+    const existing = localStorage.getItem(DEVICE_ID_STORAGE_KEY);
+    if (existing && existing.trim() && !existing.startsWith('RESET_')) {
+      return existing.trim();
+    }
+    return generateFreshClientDeviceId();
+  } catch {
+    return 'DEV-' + Math.random().toString(36).substring(2, 10).toUpperCase();
+  }
+}
+
+export function parseResetDeviceTimestampMs(deviceId?: string | null): number {
+  const s = String(deviceId || '').trim();
+  if (!s.startsWith('RESET_')) return 0;
+  const match = s.match(/(\d{10,13})/);
+  if (!match?.[1]) return 0;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return num < 1e12 ? Math.round(num * 1000) : Math.round(num);
 }
 
 export function isManualLoggedOut(): boolean {
@@ -1894,37 +1913,58 @@ export function evaluateClientAccessState(params: {
     return false;
   };
 
+  const localSessionToken = String(
+    session?.activeSessionToken || loadActiveSessionToken() || ''
+  ).trim();
+  const sessionLoggedInAt = Number(session?.loggedInAt || 0);
+
+  const isRowDeletedFlag = (r: any) =>
+    Boolean(
+      r &&
+        (r.is_deleted === true ||
+          String(r.is_deleted || '').toLowerCase() === 'true' ||
+          r.is_self_deleted === true ||
+          String(r.is_self_deleted || '').toLowerCase() === 'true' ||
+          ['DELETED', 'REMOVED', 'SELF_DELETED'].includes(
+            String(r.account_status || r.status || '').trim().toUpperCase()
+          ))
+    );
+
   const findBestMatchedRecord = (list: any[]) => {
     if (!Array.isArray(list) || list.length === 0) return null;
-    if (targetEmail) {
-      const byEmail = list.find(
-        (r) => r && String(r.email || '').trim().toLowerCase() === targetEmail
+    const candidates = list.filter(matchesRecord);
+    if (candidates.length === 0) return null;
+    if (candidates.length === 1) return candidates[0];
+
+    const scoreCandidate = (r: any): number => {
+      let score = 0;
+      const rId = String(r?.id || '').trim();
+      const rDev = String(r?.device_id || r?.deviceId || '').trim();
+      const rTok = String(r?.active_session_token || '').trim();
+      const rEmail = String(r?.email || '').trim().toLowerCase();
+      const rPhone = normalizePhoneDigits(r?.phone || '');
+      const rDeleted = isRowDeletedFlag(r);
+      const rReset = rDev.startsWith('RESET_');
+      const rTs = Math.max(
+        parseTimestampMs(r?.updated_at),
+        parseTimestampMs(r?.last_cloud_sync),
+        parseTimestampMs(r?.last_seen),
+        parseTimestampMs(r?.force_logout_at),
+        parseTimestampMs(r?.forced_logout_at)
       );
-      if (byEmail) return byEmail;
-    }
-    if (targetPhoneDigits) {
-      const byPhone = list.find(
-        (r) => r && normalizePhoneDigits(r.phone || '') === targetPhoneDigits
-      );
-      if (byPhone) return byPhone;
-    }
-    if (targetUserId) {
-      const byId = list.find((r) => r && String(r.id || '').trim() === targetUserId);
-      if (byId) return byId;
-    }
-    if (targetCnicDigits) {
-      const byCnic = list.find(
-        (r) => r && normalizeCnicDigits(r.cnic || '') === targetCnicDigits
-      );
-      if (byCnic) return byCnic;
-    }
-    if (clientDeviceId) {
-      const byDev = list.find(
-        (r) => r && String(r.device_id || r.deviceId || '').trim() === clientDeviceId
-      );
-      if (byDev) return byDev;
-    }
-    return null;
+
+      if (targetUserId && rId && rId === targetUserId) score += 100;
+      if (localSessionToken && rTok && rTok === localSessionToken) score += 80;
+      if (clientDeviceId && rDev && !rReset && rDev === clientDeviceId) score += 60;
+      if (targetEmail && rEmail && rEmail === targetEmail) score += 30;
+      if (targetPhoneDigits && rPhone && rPhone === targetPhoneDigits) score += 20;
+      if (!rDeleted) score += 40;
+      // Only let a RESET_ duplicate outrank an active row if the reset happened AFTER this login
+      if (rReset && (!sessionLoggedInAt || rTs <= sessionLoggedInAt)) score -= 35;
+      return score;
+    };
+
+    return [...candidates].sort((a, b) => scoreCandidate(b) - scoreCandidate(a))[0];
   };
 
   const matchesHardwareOrNetwork = (r: any) => {
@@ -1946,18 +1986,13 @@ export function evaluateClientAccessState(params: {
     : Object.values(masterCfg?.userAccessControl || {});
   const matchedUac: any = findBestMatchedRecord(uacList);
 
-  const deviceCandidates = [
-    matchedUser?.device_id,
-    matchedClientUser?.device_id,
-    matchedSub?.device_id,
-    matchedUac?.device_id,
-    matchedUac?.deviceId,
-  ]
-    .map((d) => String(d || '').trim())
-    .filter(Boolean);
+  const userDevId = String(matchedUser?.device_id || '').trim();
+  const clientUserDevId = String(matchedClientUser?.device_id || '').trim();
+  const subDevId = String(matchedSub?.device_id || '').trim();
+  const uacDevId = String(matchedUac?.device_id || matchedUac?.deviceId || '').trim();
 
-  const resetDeviceId = deviceCandidates.find((d) => d.startsWith('RESET_')) || '';
-  const cloudDeviceId = resetDeviceId || deviceCandidates[0] || '';
+  const liveDeviceCandidates = [userDevId, clientUserDevId].filter(Boolean);
+  const allDeviceCandidates = [userDevId, clientUserDevId, subDevId, uacDevId].filter(Boolean);
 
   const nowRef = effectiveServerNowMs || Date.now();
   const isRecentLogin = session?.loggedInAt
@@ -1965,22 +2000,83 @@ export function evaluateClientAccessState(params: {
     : false;
 
   // Single-Device Active Session Check (active_session_token)
-  const cloudSessionToken = String(
-    matchedUser?.active_session_token || matchedClientUser?.active_session_token || ''
-  ).trim();
-  const localSessionToken = String(
-    session?.activeSessionToken || loadActiveSessionToken() || ''
-  ).trim();
+  // Ignore temporary password-reset tokens (RESET_OTP:...) and allow cross-table healing if either users or client_users matches localSessionToken
+  const rawUserToken = String(matchedUser?.active_session_token || '').trim();
+  const rawClientToken = String(matchedClientUser?.active_session_token || '').trim();
+  const validUserToken = rawUserToken && !rawUserToken.startsWith('RESET_') ? rawUserToken : '';
+  const validClientToken = rawClientToken && !rawClientToken.startsWith('RESET_') ? rawClientToken : '';
+  const primaryTokenMatches = Boolean(
+    localSessionToken &&
+      ((validUserToken && validUserToken === localSessionToken) ||
+        (validClientToken && validClientToken === localSessionToken))
+  );
+  const cloudSessionToken = validUserToken || validClientToken || '';
   const sessionConflict = Boolean(
     session &&
       !isRecentLogin &&
+      !primaryTokenMatches &&
       cloudSessionToken &&
       localSessionToken &&
       cloudSessionToken !== localSessionToken
   );
 
+  const primaryBoundToSession = Boolean(
+    session?.deviceId &&
+      !session.deviceId.startsWith('RESET_') &&
+      ((userDevId && userDevId === session.deviceId) ||
+        (clientUserDevId && clientUserDevId === session.deviceId))
+  );
+
+  // Determine whether a RESET_ device_id is a fresh Admin Reset (never let stale UAC snapshot or stale secondary table cause a logout loop)
+  const isFreshResetCandidate = (dev: string, row: any, isUacSnapshot = false): boolean => {
+    if (!dev || !dev.startsWith('RESET_')) return false;
+    if (session?.deviceId && dev === session.deviceId) return false;
+    if (isUacSnapshot && (primaryBoundToSession || primaryTokenMatches)) {
+      return false;
+    }
+    const resetEmbedTs = parseResetDeviceTimestampMs(dev);
+    const rowSyncTs = Math.max(
+      parseTimestampMs(row?.updated_at),
+      parseTimestampMs(row?.last_updated),
+      parseTimestampMs(row?.last_seen),
+      parseTimestampMs(row?.last_cloud_sync)
+    );
+    // If another live primary table already bound this session token & device AFTER the reset timestamp, treat leftover RESET_ as stale
+    if (
+      primaryTokenMatches &&
+      primaryBoundToSession &&
+      resetEmbedTs > 0 &&
+      sessionLoggedInAt > resetEmbedTs
+    ) {
+      return false;
+    }
+    if (isUacSnapshot && resetEmbedTs > 0 && sessionLoggedInAt > resetEmbedTs) {
+      return false;
+    }
+    if (!isUacSnapshot && row === matchedSub && primaryBoundToSession && primaryTokenMatches) {
+      return false;
+    }
+    if (
+      isUacSnapshot &&
+      (matchedUser || matchedClientUser) &&
+      rowSyncTs > 0 &&
+      sessionLoggedInAt > rowSyncTs
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  const resetDeviceId =
+    (isFreshResetCandidate(userDevId, matchedUser) ? userDevId : '') ||
+    (isFreshResetCandidate(clientUserDevId, matchedClientUser) ? clientUserDevId : '') ||
+    (isFreshResetCandidate(subDevId, matchedSub) ? subDevId : '') ||
+    (isFreshResetCandidate(uacDevId, matchedUac, true) ? uacDevId : '');
+  const cloudDeviceId =
+    resetDeviceId || liveDeviceCandidates[0] || allDeviceCandidates[0] || '';
+
   // Check if Admin triggered RESET_ OR force_logout_at / forced_logout_at is newer than session.loggedInAt
-  const forceLogoutTs = Math.max(
+  const liveForceLogoutTs = Math.max(
     parseTimestampMs(matchedUser?.force_logout_at),
     parseTimestampMs(matchedUser?.forced_logout_at),
     parseTimestampMs(matchedUser?.forcedLogoutAt),
@@ -1992,16 +2088,31 @@ export function evaluateClientAccessState(params: {
     parseTimestampMs(matchedSub?.force_logout_at),
     parseTimestampMs(matchedSub?.forced_logout_at),
     parseTimestampMs(matchedSub?.forcedLogoutAt),
+    parseTimestampMs(matchedSub?.forceLogoutAt)
+  );
+  const uacForceLogoutTs = Math.max(
     parseTimestampMs(matchedUac?.force_logout_at),
     parseTimestampMs(matchedUac?.forced_logout_at),
     parseTimestampMs(matchedUac?.forceLogoutAt),
     parseTimestampMs(matchedUac?.forcedLogoutAt)
   );
+  const liveSyncWatermark = Math.max(
+    sessionLoggedInAt,
+    parseTimestampMs(matchedUser?.last_cloud_sync),
+    parseTimestampMs(matchedClientUser?.last_cloud_sync)
+  );
+  const effectiveUacForceLogoutTs =
+    uacForceLogoutTs > 0 &&
+    !(primaryTokenMatches && liveForceLogoutTs === 0 && liveSyncWatermark >= uacForceLogoutTs)
+      ? uacForceLogoutTs
+      : 0;
+
+  const forceLogoutTs = Math.max(liveForceLogoutTs, effectiveUacForceLogoutTs);
   const isRemoteForceLogout = Boolean(
     session &&
       !isRecentLogin &&
       forceLogoutTs > 0 &&
-      forceLogoutTs > Number(session.loggedInAt || 0)
+      forceLogoutTs > sessionLoggedInAt
   );
   const isCloudDeviceReset = Boolean(
     session &&
@@ -4070,5 +4181,312 @@ export async function deleteClientAccountInSupabase(params: {
     return { ok: false, error: err?.message || 'Account delete karte waqt error aaya.' };
   }
 }
+
+/**
+ * Reliably bind activeDeviceId, active_session_token, and clear force_logout_at / forced_logout_at / force_password_reset
+ * across users, client_users, and subscriptions (including duplicate rows by email/phone and 409 unique-device_id recovery).
+ */
+export async function bindAccountSessionAcrossTables(params: {
+  targetDeviceId: string;
+  sessionToken: string;
+  matchedUser?: any | null;
+  matchedClientUser?: any | null;
+  matchedSub?: any | null;
+  email?: string;
+  phone?: string;
+  userFilter?: string;
+  clientUserFilter?: string;
+  subFilter?: string;
+  userPatchPayload: Record<string, any>;
+  clientUserPatchPayload: Record<string, any>;
+  subPatchPayload: Record<string, any>;
+  createUserPayload?: Record<string, any> | null;
+  rebindDeviceId: boolean;
+}): Promise<{
+  resolvedDeviceId: string;
+  usersWriteOk: boolean;
+  clientUsersWriteOk: boolean;
+  rlsError?: string;
+}> {
+  let boundDeviceId = String(params.targetDeviceId || '').trim() || getOrCreateClientDeviceId();
+  const cleanEmail = String(params.email || '').trim().toLowerCase();
+  const cleanPhone = String(params.phone || '').trim();
+
+  const clearFlagsPayload = {
+    active_session_token: params.sessionToken,
+    force_logout_at: null,
+    forced_logout_at: null,
+    force_password_reset: false,
+  };
+  const subClearFlags = {
+    force_logout_at: null,
+    forced_logout_at: null,
+  };
+
+  const patchWith409Recovery = async (
+    table: 'users' | 'client_users' | 'subscriptions',
+    query: string,
+    payload: Record<string, any>,
+    includeDeviceId: boolean
+  ): Promise<{ ok: boolean; status: number; updatedCount: number; error?: string }> => {
+    if (!query) return { ok: true, status: 200, updatedCount: 0 };
+    const effectivePayload: Record<string, any> = {
+      ...payload,
+      ...(includeDeviceId
+        ? table === 'users'
+          ? { device_id: boundDeviceId, user_id: boundDeviceId }
+          : { device_id: boundDeviceId }
+        : {}),
+    };
+    const res = await callSupabaseProxy({
+      table,
+      method: 'PATCH',
+      query,
+      payload: effectivePayload,
+      returnRepresentation: true,
+      timeoutMs: 8000,
+    });
+    if (res.ok) {
+      const count = Array.isArray(res.data) ? res.data.length : 1;
+      return { ok: true, status: res.status, updatedCount: count };
+    }
+    if (res.status === 409 && includeDeviceId) {
+      // Unique constraint on device_id/user_id (e.g. an old deleted row still holds boundDeviceId): rotate to a fresh DEV-...
+      boundDeviceId = generateFreshClientDeviceId();
+      const retryPayload: Record<string, any> = {
+        ...payload,
+        ...(table === 'users'
+          ? { device_id: boundDeviceId, user_id: boundDeviceId }
+          : { device_id: boundDeviceId }),
+      };
+      const retryRes = await callSupabaseProxy({
+        table,
+        method: 'PATCH',
+        query,
+        payload: retryPayload,
+        returnRepresentation: true,
+        timeoutMs: 8000,
+      });
+      if (retryRes.ok) {
+        const count = Array.isArray(retryRes.data) ? retryRes.data.length : 1;
+        return { ok: true, status: retryRes.status, updatedCount: count };
+      }
+      return {
+        ok: false,
+        status: retryRes.status,
+        updatedCount: 0,
+        error: retryRes.error,
+      };
+    }
+    return { ok: false, status: res.status, updatedCount: 0, error: res.error };
+  };
+
+  const sweepFilter =
+    cleanEmail && cleanEmail.includes('@')
+      ? `email=ilike.${encodeURIComponent(cleanEmail)}`
+      : cleanPhone && cleanPhone.length >= 7
+      ? `phone=eq.${encodeURIComponent(cleanPhone)}`
+      : '';
+
+  let usersRes: { ok: boolean; status: number; updatedCount: number; error?: string } = {
+    ok: true,
+    status: 200,
+    updatedCount: 0,
+  };
+  let cuRes: { ok: boolean; status: number; updatedCount: number; error?: string } = {
+    ok: true,
+    status: 200,
+    updatedCount: 0,
+  };
+
+  // 1) Primary row PATCH / upsert on users, client_users, subscriptions
+  if (params.matchedUser && params.userFilter) {
+    usersRes = await patchWith409Recovery(
+      'users',
+      params.userFilter,
+      { ...params.userPatchPayload, ...clearFlagsPayload },
+      params.rebindDeviceId
+    );
+    if (usersRes.ok && usersRes.updatedCount === 0 && sweepFilter && sweepFilter !== params.userFilter) {
+      usersRes = await patchWith409Recovery(
+        'users',
+        sweepFilter,
+        { ...params.userPatchPayload, ...clearFlagsPayload },
+        params.rebindDeviceId
+      );
+    }
+  } else if (!params.matchedUser && params.createUserPayload) {
+    const createRes = await callSupabaseProxy({
+      table: 'users',
+      method: 'POST',
+      upsert: true,
+      payload: {
+        ...params.createUserPayload,
+        device_id: boundDeviceId,
+        user_id: boundDeviceId,
+        ...clearFlagsPayload,
+      },
+      timeoutMs: 8000,
+    });
+    if (!createRes.ok && createRes.status === 409) {
+      boundDeviceId = generateFreshClientDeviceId();
+      const retryCreate = await callSupabaseProxy({
+        table: 'users',
+        method: 'POST',
+        upsert: true,
+        payload: {
+          ...params.createUserPayload,
+          device_id: boundDeviceId,
+          user_id: boundDeviceId,
+          ...clearFlagsPayload,
+        },
+        timeoutMs: 8000,
+      });
+      usersRes = {
+        ok: retryCreate.ok,
+        status: retryCreate.status,
+        updatedCount: retryCreate.ok ? 1 : 0,
+        error: retryCreate.error,
+      };
+    } else {
+      usersRes = {
+        ok: createRes.ok,
+        status: createRes.status,
+        updatedCount: createRes.ok ? 1 : 0,
+        error: createRes.error,
+      };
+    }
+  }
+
+  // Now boundDeviceId is finalized (in case 409 triggered rotation) — update client_users and subscriptions with the SAME boundDeviceId
+  const [cuOutcome, subOutcome] = await Promise.all([
+    params.clientUserFilter
+      ? (async () => {
+          const r1 = await patchWith409Recovery(
+            'client_users',
+            params.clientUserFilter!,
+            { ...params.clientUserPatchPayload, ...clearFlagsPayload },
+            params.rebindDeviceId
+          );
+          if (r1.ok && r1.updatedCount === 0 && sweepFilter && sweepFilter !== params.clientUserFilter) {
+            return patchWith409Recovery(
+              'client_users',
+              sweepFilter,
+              { ...params.clientUserPatchPayload, ...clearFlagsPayload },
+              params.rebindDeviceId
+            );
+          }
+          return r1;
+        })()
+      : Promise.resolve({ ok: true, status: 200, updatedCount: 0 }),
+    params.subFilter
+      ? (async () => {
+          const r1 = await patchWith409Recovery(
+            'subscriptions',
+            params.subFilter!,
+            { ...params.subPatchPayload, ...subClearFlags },
+            params.rebindDeviceId
+          );
+          if (r1.ok && r1.updatedCount === 0 && sweepFilter && sweepFilter !== params.subFilter) {
+            return patchWith409Recovery(
+              'subscriptions',
+              sweepFilter,
+              { ...params.subPatchPayload, ...subClearFlags },
+              params.rebindDeviceId
+            );
+          }
+          return r1;
+        })()
+      : Promise.resolve({ ok: true, status: 200, updatedCount: 0 }),
+  ]);
+  cuRes = cuOutcome;
+  void subOutcome;
+
+  // If boundDeviceId changed during client_users 409 recovery, re-sync users.device_id to match
+  if (params.rebindDeviceId && params.matchedUser && params.userFilter && usersRes.ok) {
+    callSupabaseProxy({
+      table: 'users',
+      method: 'PATCH',
+      query: params.userFilter,
+      payload: { device_id: boundDeviceId, user_id: boundDeviceId },
+      timeoutMs: 5000,
+    }).catch(() => {});
+  }
+
+  // 2) Sweep any duplicate rows for the same email/phone that might still hold RESET_ or force_logout_at or RESET_OTP: token
+  if (sweepFilter) {
+    await Promise.allSettled([
+      callSupabaseProxy({
+        table: 'users',
+        method: 'PATCH',
+        query: `${sweepFilter}&device_id=like.RESET_%25`,
+        payload: {
+          device_id: boundDeviceId,
+          user_id: boundDeviceId,
+          ...clearFlagsPayload,
+        },
+        timeoutMs: 6000,
+      }).catch(() => null),
+      callSupabaseProxy({
+        table: 'client_users',
+        method: 'PATCH',
+        query: `${sweepFilter}&device_id=like.RESET_%25`,
+        payload: {
+          device_id: boundDeviceId,
+          ...clearFlagsPayload,
+        },
+        timeoutMs: 6000,
+      }).catch(() => null),
+      callSupabaseProxy({
+        table: 'subscriptions',
+        method: 'PATCH',
+        query: `${sweepFilter}&device_id=like.RESET_%25`,
+        payload: {
+          device_id: boundDeviceId,
+          ...subClearFlags,
+        },
+        timeoutMs: 6000,
+      }).catch(() => null),
+      // Also clear force_logout_at and active_session_token across all rows of this email/phone even if device_id differs
+      callSupabaseProxy({
+        table: 'users',
+        method: 'PATCH',
+        query: sweepFilter,
+        payload: clearFlagsPayload,
+        timeoutMs: 6000,
+      }).catch(() => null),
+      callSupabaseProxy({
+        table: 'client_users',
+        method: 'PATCH',
+        query: sweepFilter,
+        payload: clearFlagsPayload,
+        timeoutMs: 6000,
+      }).catch(() => null),
+      callSupabaseProxy({
+        table: 'subscriptions',
+        method: 'PATCH',
+        query: sweepFilter,
+        payload: subClearFlags,
+        timeoutMs: 6000,
+      }).catch(() => null),
+    ]);
+  }
+
+  const rlsError =
+    (params.matchedUser && !usersRes.ok && (usersRes.status === 401 || usersRes.status === 403)
+      ? usersRes.error || `Supabase users PATCH denied (${usersRes.status})`
+      : undefined) ||
+    (params.matchedClientUser && !cuRes.ok && (cuRes.status === 401 || cuRes.status === 403)
+      ? cuRes.error || `Supabase client_users PATCH denied (${cuRes.status})`
+      : undefined);
+
+  return {
+    resolvedDeviceId: boundDeviceId,
+    usersWriteOk: usersRes.ok,
+    clientUsersWriteOk: cuRes.ok,
+    rlsError,
+  };
+}
+
 
 

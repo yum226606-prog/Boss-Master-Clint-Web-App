@@ -372,6 +372,7 @@ export async function callSupabaseProxy(params: {
   query?: string;
   payload?: any;
   upsert?: boolean;
+  returnRepresentation?: boolean;
   timeoutMs?: number;
 }) {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -410,6 +411,8 @@ export async function callSupabaseProxy(params: {
 
   if (params.upsert && (method === 'POST' || method === 'PATCH')) {
     headers['Prefer'] = 'resolution=merge-duplicates,return=representation';
+  } else if (params.returnRepresentation && (method === 'POST' || method === 'PATCH')) {
+    headers['Prefer'] = 'return=representation';
   }
 
   const startTime = Date.now();

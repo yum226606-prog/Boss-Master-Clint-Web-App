@@ -35,6 +35,7 @@ import {
 } from '../utils/supabaseClientConfig';
 import {
   BiometricBinding,
+  bindAccountSessionAcrossTables,
   BossUserRole,
   buildPakPhoneOrFilterClauses,
   clearBiometricBinding,
@@ -571,14 +572,26 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
     const latestForceLogoutTs = Math.max(
       parseTimestampMs(matchedUser?.force_logout_at),
       parseTimestampMs(matchedUser?.forced_logout_at),
+      parseTimestampMs(matchedUser?.forcedLogoutAt),
+      parseTimestampMs(matchedUser?.forceLogoutAt),
       parseTimestampMs(matchedClientUser?.force_logout_at),
       parseTimestampMs(matchedClientUser?.forced_logout_at),
+      parseTimestampMs(matchedClientUser?.forcedLogoutAt),
+      parseTimestampMs(matchedClientUser?.forceLogoutAt),
       parseTimestampMs(matchedSub?.force_logout_at),
       parseTimestampMs(matchedSub?.forced_logout_at),
+      parseTimestampMs(matchedSub?.forcedLogoutAt),
+      parseTimestampMs(matchedSub?.forceLogoutAt),
       parseTimestampMs(matchedUac?.force_logout_at),
-      parseTimestampMs(matchedUac?.forced_logout_at)
+      parseTimestampMs(matchedUac?.forced_logout_at),
+      parseTimestampMs(matchedUac?.forcedLogoutAt),
+      parseTimestampMs(matchedUac?.forceLogoutAt)
     );
-    const safeLoginNow = Math.max(now, latestForceLogoutTs > 0 ? latestForceLogoutTs + 1000 : 0);
+    const safeLoginNow = Math.max(
+      now,
+      Date.now(),
+      latestForceLogoutTs > 0 ? latestForceLogoutTs + 1000 : 0
+    );
 
     const sessionToken = generateActiveSessionToken();
 
@@ -663,13 +676,13 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       active_session_token: sessionToken,
       force_logout_at: null,
       forced_logout_at: null,
+      force_password_reset: false,
       last_seen: nowIso,
-      last_cloud_sync: now,
+      last_cloud_sync: safeLoginNow,
       ...networkTelemetry,
       device_model: deviceModel,
       fingerprint_enabled: true,
       ...ownerVipFields,
-      ...(shouldRebindDevice ? { device_id: effectiveDeviceId, user_id: effectiveDeviceId } : {}),
       ...(gps
         ? { latitude: gps.latitude, longitude: gps.longitude, location_url: gps.locationUrl }
         : {}),
@@ -677,55 +690,60 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
     const subPatch: Record<string, any> = {
       trial_used: true,
+      force_logout_at: null,
+      forced_logout_at: null,
       ...networkTelemetry,
       ...ownerVipFields,
-      ...(shouldRebindDevice ? { device_id: effectiveDeviceId } : {}),
       updated_at: nowIso,
-      last_updated: now,
+      last_updated: safeLoginNow,
     };
 
     saveActiveSessionToken(sessionToken);
     setManualLoggedOut(false);
 
-    await Promise.all([
-      userFilter
-        ? callSupabaseProxy({
-            table: 'users',
-            method: 'PATCH',
-            query: userFilter,
-            payload: telemetryPatch,
-            timeoutMs: 7000,
-          })
-        : Promise.resolve(null),
-      clientUserFilter
-        ? callSupabaseProxy({
-            table: 'client_users',
-            method: 'PATCH',
-            query: clientUserFilter,
-            payload: {
-              active_session_token: sessionToken,
-              force_logout_at: null,
-              forced_logout_at: null,
-              is_online: true,
-              last_seen: nowIso,
-              ...networkTelemetry,
-              device_model: deviceModel,
-              fingerprint_enabled: true,
-              ...(shouldRebindDevice ? { device_id: effectiveDeviceId } : {}),
-            },
-            timeoutMs: 7000,
-          })
-        : Promise.resolve(null),
-      subFilter
-        ? callSupabaseProxy({
-            table: 'subscriptions',
-            method: 'PATCH',
-            query: subFilter,
-            payload: subPatch,
-            timeoutMs: 7000,
-          })
-        : Promise.resolve(null),
-    ]).catch(() => {});
+    const bindResult = await bindAccountSessionAcrossTables({
+      targetDeviceId: effectiveDeviceId,
+      sessionToken,
+      matchedUser,
+      matchedClientUser,
+      matchedSub,
+      email: resolvedEmail,
+      phone: resolvedPhone,
+      userFilter,
+      clientUserFilter,
+      subFilter,
+      userPatchPayload: telemetryPatch,
+      clientUserPatchPayload: {
+        active_session_token: sessionToken,
+        force_logout_at: null,
+        forced_logout_at: null,
+        force_password_reset: false,
+        is_online: true,
+        last_seen: nowIso,
+        last_cloud_sync: safeLoginNow,
+        ...networkTelemetry,
+        device_model: deviceModel,
+        fingerprint_enabled: true,
+      },
+      subPatchPayload: subPatch,
+      rebindDeviceId: shouldRebindDevice,
+    });
+
+    if (
+      !isOwner &&
+      bindResult.rlsError &&
+      !bindResult.usersWriteOk &&
+      !bindResult.clientUsersWriteOk
+    ) {
+      setErrorMsg(
+        `Database update blocked (${bindResult.rlsError}). Supabase RLS UPDATE policy check karein.`
+      );
+      return false;
+    }
+
+    const finalEffectiveDeviceId = shouldRebindDevice
+      ? bindResult.resolvedDeviceId
+      : effectiveDeviceId;
 
     const trialStart =
       [
@@ -775,13 +793,13 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
     const session: ClientAuthSession = {
       verified: true,
-      deviceId: effectiveDeviceId,
+      deviceId: finalEffectiveDeviceId,
       userId: String(
         matchedUser?.id ||
           matchedClientUser?.id ||
           matchedUser?.user_id ||
           matchedClientUser?.user_id ||
-          effectiveDeviceId
+          finalEffectiveDeviceId
       ),
       name: resolvedName,
       phone: resolvedPhone,
@@ -1667,6 +1685,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
                   cnic_back_url: gpCnicBack,
                   otp_verified: true,
                   email_verified: true,
+                  force_logout_at: null,
+                  forced_logout_at: null,
+                  force_password_reset: false,
                   ...stepNetTelemetry,
                   ...carryFields,
                   device_model: googleProfileStep.deviceModel,
@@ -1894,6 +1915,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         device_model: googleProfileStep.deviceModel,
         fingerprint_enabled: true,
         active_session_token: sessionToken,
+        force_logout_at: null,
+        forced_logout_at: null,
+        force_password_reset: false,
         is_online: true,
         last_seen: nowIso,
         is_registered: true,
@@ -1956,6 +1980,8 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         activated_until: expiry,
         activated_until_ms: expiry,
         subscription_expiry: expiry,
+        force_logout_at: null,
+        forced_logout_at: null,
         last_updated: now,
         updated_at: nowIso,
         created_at: nowIso,
@@ -2008,6 +2034,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
                 device_model: googleProfileStep.deviceModel,
                 fingerprint_enabled: true,
                 active_session_token: sessionToken,
+                force_logout_at: null,
+                forced_logout_at: null,
+                force_password_reset: false,
                 is_online: true,
                 last_seen: nowIso,
               },
@@ -2044,6 +2073,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
                 device_model: googleProfileStep.deviceModel,
                 fingerprint_enabled: true,
                 active_session_token: sessionToken,
+                force_logout_at: null,
+                forced_logout_at: null,
+                force_password_reset: false,
                 is_online: true,
                 last_seen: nowIso,
                 created_at: nowIso,
@@ -2878,14 +2910,26 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
     const latestForceLogoutTs = Math.max(
       parseTimestampMs(matchedUser?.force_logout_at),
       parseTimestampMs(matchedUser?.forced_logout_at),
+      parseTimestampMs(matchedUser?.forcedLogoutAt),
+      parseTimestampMs(matchedUser?.forceLogoutAt),
       parseTimestampMs(matchedClientUser?.force_logout_at),
       parseTimestampMs(matchedClientUser?.forced_logout_at),
+      parseTimestampMs(matchedClientUser?.forcedLogoutAt),
+      parseTimestampMs(matchedClientUser?.forceLogoutAt),
       parseTimestampMs(matchedSub?.force_logout_at),
       parseTimestampMs(matchedSub?.forced_logout_at),
+      parseTimestampMs(matchedSub?.forcedLogoutAt),
+      parseTimestampMs(matchedSub?.forceLogoutAt),
       parseTimestampMs(matchedUac?.force_logout_at),
-      parseTimestampMs(matchedUac?.forced_logout_at)
+      parseTimestampMs(matchedUac?.forced_logout_at),
+      parseTimestampMs(matchedUac?.forcedLogoutAt),
+      parseTimestampMs(matchedUac?.forceLogoutAt)
     );
-    const safeLoginNow = Math.max(now, latestForceLogoutTs > 0 ? latestForceLogoutTs + 1000 : 0);
+    const safeLoginNow = Math.max(
+      now,
+      Date.now(),
+      latestForceLogoutTs > 0 ? latestForceLogoutTs + 1000 : 0
+    );
 
     // Optional new password save if legacy account had none
     const newPasswordHashToSave =
@@ -2918,8 +2962,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       active_session_token: sessionToken,
       force_logout_at: null,
       forced_logout_at: null,
+      force_password_reset: false,
       last_seen: nowIso,
-      last_cloud_sync: now,
+      last_cloud_sync: safeLoginNow,
       ...loginNetTelemetry,
       device_model: deviceModel,
       fingerprint_enabled: true,
@@ -2956,6 +3001,8 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
     setManualLoggedOut(false);
     saveActiveSessionToken(sessionToken);
+
+    let boundDeviceIdResult = activeDeviceId;
 
     if (!matchedUser && isOwner) {
       const ownerName = String(
@@ -3020,163 +3067,86 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
           timeoutMs: 8000,
         }),
       ]).catch(() => {});
-    } else if (isDeviceResetOrUnbound) {
-      // Admin triggered Device Reset (RESET_... / null / empty): smoothly allow login & bind activeDeviceId across all 3 tables
-      await Promise.all([
-        matchedUser && loginUserFilter
-          ? callSupabaseProxy({
-              table: 'users',
-              method: 'PATCH',
-              query: loginUserFilter,
-              payload: {
-                device_id: activeDeviceId,
-                user_id: activeDeviceId,
-                ...commonTelemetryPayload,
-              },
-              timeoutMs: 7000,
-            }).catch(() => null)
-          : !matchedUser && (matchedClientUser || matchedSub)
-          ? callSupabaseProxy({
-              table: 'users',
-              method: 'POST',
-              upsert: true,
-              payload: {
-                device_id: activeDeviceId,
-                user_id: activeDeviceId,
-                name: String(
-                  matchedClientUser?.name || matchedSub?.user_name || matchedUac?.name || 'Valued Client'
-                ),
-                company_name: String(matchedClientUser?.company_name || ''),
-                email: targetEmailCheck,
-                phone: targetPhoneCheck,
-                cnic: targetCnicCheck,
-                shop_address: String(matchedClientUser?.shop_address || ''),
-                ...(storedHash ? { password_hash: storedHash } : {}),
-                ...(storedPlain ? { password: storedPlain, plain_password: storedPlain } : {}),
-                otp_verified: Boolean(matchedClientUser?.otp_verified ?? true),
-                email_verified: Boolean(matchedClientUser?.email_verified ?? true),
-                force_password_reset: false,
-                ...commonTelemetryPayload,
-                created_at: matchedClientUser?.created_at || matchedSub?.created_at || nowIso,
-              },
-              timeoutMs: 8000,
-            }).catch(() => null)
-          : Promise.resolve(null),
-        loginClientFilter
-          ? callSupabaseProxy({
-              table: 'client_users',
-              method: 'PATCH',
-              query: loginClientFilter,
-              payload: {
-                device_id: activeDeviceId,
-                active_session_token: sessionToken,
-                force_logout_at: null,
-                forced_logout_at: null,
-                is_online: true,
-                last_seen: nowIso,
-                ...loginNetTelemetry,
-                device_model: deviceModel,
-                fingerprint_enabled: true,
-              },
-              timeoutMs: 7000,
-            }).catch(() => null)
-          : Promise.resolve(null),
-        loginSubFilter
-          ? callSupabaseProxy({
-              table: 'subscriptions',
-              method: 'PATCH',
-              query: loginSubFilter,
-              payload: {
-                device_id: activeDeviceId,
-                ...loginNetTelemetry,
-                ...ownerVipFields,
-                last_updated: now,
-                updated_at: nowIso,
-              },
-              timeoutMs: 7000,
-            }).catch(() => null)
-          : Promise.resolve(null),
-      ]);
-    } else if (enforceLock && cloudDeviceId && cloudDeviceId !== activeDeviceId) {
+    } else if (!isDeviceResetOrUnbound && enforceLock && cloudDeviceId && cloudDeviceId !== activeDeviceId) {
       setErrorMsg(
         'Yeh account kisi aur device par registered hai. Admin se Device Reset karwayein.'
       );
       return false;
     } else {
-      const targetUserSyncDevId = cloudDeviceId || activeDeviceId;
-      await Promise.all([
-        matchedUser && loginUserFilter
-          ? callSupabaseProxy({
-              table: 'users',
-              method: 'PATCH',
-              query: loginUserFilter,
-              payload: {
-                ...(!cloudDeviceId ? { device_id: activeDeviceId, user_id: activeDeviceId } : {}),
-                ...commonTelemetryPayload,
-              },
-              timeoutMs: 6000,
-            }).catch(() => {})
-          : !matchedUser && (matchedClientUser || matchedSub)
-          ? callSupabaseProxy({
-              table: 'users',
-              method: 'POST',
-              upsert: true,
-              payload: {
-                device_id: targetUserSyncDevId,
-                user_id: targetUserSyncDevId,
-                name: String(
-                  matchedClientUser?.name || matchedSub?.user_name || matchedUac?.name || 'Valued Client'
-                ),
-                company_name: String(matchedClientUser?.company_name || ''),
-                email: targetEmailCheck,
-                phone: targetPhoneCheck,
-                cnic: targetCnicCheck,
-                shop_address: String(matchedClientUser?.shop_address || ''),
-                ...(storedHash ? { password_hash: storedHash } : {}),
-                ...(storedPlain ? { password: storedPlain, plain_password: storedPlain } : {}),
-                otp_verified: Boolean(matchedClientUser?.otp_verified ?? true),
-                email_verified: Boolean(matchedClientUser?.email_verified ?? true),
-                force_password_reset: false,
-                ...commonTelemetryPayload,
-                created_at: matchedClientUser?.created_at || matchedSub?.created_at || nowIso,
-              },
-              timeoutMs: 8000,
-            }).catch(() => null)
-          : Promise.resolve(null),
-        loginClientFilter
-          ? callSupabaseProxy({
-              table: 'client_users',
-              method: 'PATCH',
-              query: loginClientFilter,
-              payload: {
-                active_session_token: sessionToken,
-                force_logout_at: null,
-                forced_logout_at: null,
-                is_online: true,
-                last_seen: nowIso,
-                ...loginNetTelemetry,
-                device_model: deviceModel,
-                fingerprint_enabled: true,
-                ...(!cloudDeviceId ? { device_id: activeDeviceId } : {}),
-              },
-              timeoutMs: 6000,
-            }).catch(() => {})
-          : Promise.resolve(null),
-        loginSubFilter
-          ? callSupabaseProxy({
-              table: 'subscriptions',
-              method: 'PATCH',
-              query: loginSubFilter,
-              payload: {
-                ...loginNetTelemetry,
-                ...(!cloudDeviceId ? { device_id: activeDeviceId } : {}),
-                last_updated: now,
-                updated_at: nowIso,
-              },
-              timeoutMs: 6000,
-            }).catch(() => {})
-          : Promise.resolve(null),
-      ]);
+      const shouldRebindDevice = Boolean(isDeviceResetOrUnbound || !cloudDeviceId);
+      const targetUserSyncDevId = shouldRebindDevice ? activeDeviceId : cloudDeviceId;
+      const createUserPayload =
+        !matchedUser && (matchedClientUser || matchedSub)
+          ? {
+              device_id: targetUserSyncDevId,
+              user_id: targetUserSyncDevId,
+              name: String(
+                matchedClientUser?.name || matchedSub?.user_name || matchedUac?.name || 'Valued Client'
+              ),
+              company_name: String(matchedClientUser?.company_name || ''),
+              email: targetEmailCheck,
+              phone: targetPhoneCheck,
+              cnic: targetCnicCheck,
+              shop_address: String(matchedClientUser?.shop_address || ''),
+              ...(storedHash ? { password_hash: storedHash } : {}),
+              ...(storedPlain ? { password: storedPlain, plain_password: storedPlain } : {}),
+              otp_verified: Boolean(matchedClientUser?.otp_verified ?? true),
+              email_verified: Boolean(matchedClientUser?.email_verified ?? true),
+              force_password_reset: false,
+              ...commonTelemetryPayload,
+              created_at: matchedClientUser?.created_at || matchedSub?.created_at || nowIso,
+            }
+          : null;
+
+      const bindResult = await bindAccountSessionAcrossTables({
+        targetDeviceId: targetUserSyncDevId,
+        sessionToken,
+        matchedUser,
+        matchedClientUser,
+        matchedSub,
+        email: targetEmailCheck,
+        phone: targetPhoneCheck,
+        userFilter: loginUserFilter,
+        clientUserFilter: loginClientFilter,
+        subFilter: loginSubFilter,
+        userPatchPayload: commonTelemetryPayload,
+        clientUserPatchPayload: {
+          active_session_token: sessionToken,
+          force_logout_at: null,
+          forced_logout_at: null,
+          force_password_reset: false,
+          is_online: true,
+          last_seen: nowIso,
+          last_cloud_sync: safeLoginNow,
+          ...loginNetTelemetry,
+          device_model: deviceModel,
+          fingerprint_enabled: true,
+        },
+        subPatchPayload: {
+          ...loginNetTelemetry,
+          ...ownerVipFields,
+          last_updated: safeLoginNow,
+          updated_at: nowIso,
+        },
+        createUserPayload,
+        rebindDeviceId: shouldRebindDevice,
+      });
+
+      if (
+        !isOwner &&
+        bindResult.rlsError &&
+        !bindResult.usersWriteOk &&
+        !bindResult.clientUsersWriteOk
+      ) {
+        setErrorMsg(
+          `Database update blocked (${bindResult.rlsError}). Supabase RLS UPDATE policy check karein.`
+        );
+        return false;
+      }
+
+      if (shouldRebindDevice) {
+        boundDeviceIdResult = bindResult.resolvedDeviceId;
+      }
     }
 
     saveActiveSessionToken(sessionToken);
@@ -3226,9 +3196,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
     const sessionDeviceId = isOwner
       ? cloudDeviceId && !cloudDeviceId.startsWith('RESET_')
         ? cloudDeviceId
-        : activeDeviceId
-      : isDeviceResetOrUnbound
-      ? activeDeviceId
+        : boundDeviceIdResult
+      : isDeviceResetOrUnbound || !cloudDeviceId
+      ? boundDeviceIdResult
       : cloudDeviceId;
     const session: ClientAuthSession = {
       verified: true,
@@ -4652,6 +4622,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         device_model: deviceModel,
         fingerprint_enabled: true,
         active_session_token: sessionToken,
+        force_logout_at: null,
+        forced_logout_at: null,
+        force_password_reset: false,
         is_online: true,
         last_seen: new Date(trialStartNow).toISOString(),
         is_registered: true,
@@ -4709,6 +4682,8 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
           ? { otp_code: verifiedOtpDigits, email_otp: verifiedOtpDigits }
           : {}),
         is_self_deleted: false,
+        force_logout_at: null,
+        forced_logout_at: null,
         trial_used: true,
         status: accountStatusValue,
         account_status: accountStatusValue,
@@ -4780,6 +4755,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
                   ? { otp_code: verifiedOtpDigits, email_otp: verifiedOtpDigits }
                   : {}),
                 active_session_token: sessionToken,
+                force_logout_at: null,
+                forced_logout_at: null,
+                force_password_reset: false,
                 is_online: true,
                 last_seen: new Date(trialStartNow).toISOString(),
               },

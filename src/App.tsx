@@ -1734,35 +1734,112 @@ export default function App() {
       setUserLockedTabs(userLevelLockedTabs);
 
       const isRecentLogin =
-        (activeSession?.loggedInAt ? Date.now() - Number(activeSession.loggedInAt) < 15000 : false) ||
-        Date.now() < loginGracePeriodUntilRef.current;
+        (activeSession?.loggedInAt
+          ? Math.abs(Date.now() - Number(activeSession.loggedInAt)) < 15000 ||
+            Date.now() < Number(activeSession.loggedInAt)
+          : false) || Date.now() < loginGracePeriodUntilRef.current;
 
-      const cloudSessionToken = String(
-        evaluated.matchedUser?.active_session_token ||
-          evaluated.matchedClientUser?.active_session_token ||
-          ''
+      const rawCloudUserToken = String(evaluated.matchedUser?.active_session_token || '').trim();
+      const rawCloudClientToken = String(
+        evaluated.matchedClientUser?.active_session_token || ''
       ).trim();
       const localSessionToken = String(
         activeSession?.activeSessionToken || loadActiveSessionToken() || ''
       ).trim();
 
-      // Single-Device Session Mismatch: agar cloudUser.active_session_token khali/null ho to local token cloud par save kar do
-      if (localSessionToken && (!cloudSessionToken || isRecentLogin)) {
-        const patchFilter = `device_id=eq.${encodeURIComponent(activeSession?.deviceId || clientDeviceId)}`;
-        callSupabaseProxy({
-          table: 'users',
-          method: 'PATCH',
-          query: patchFilter,
-          payload: { active_session_token: localSessionToken },
-          timeoutMs: 6000,
-        }).catch(() => null);
-        callSupabaseProxy({
-          table: 'client_users',
-          method: 'PATCH',
-          query: patchFilter,
-          payload: { active_session_token: localSessionToken },
-          timeoutMs: 6000,
-        }).catch(() => null);
+      const buildHealFilter = (row: any) => {
+        if (row?.id) return `id=eq.${encodeURIComponent(String(row.id))}`;
+        if (activeSession?.email) {
+          return `email=ilike.${encodeURIComponent(activeSession.email.trim().toLowerCase())}`;
+        }
+        return `device_id=eq.${encodeURIComponent(activeSession?.deviceId || clientDeviceId)}`;
+      };
+
+      // Single-Device Session Mismatch: agar users/client_users mein active_session_token khali, RESET_OTP:*, ya single-table desync ho to local token cloud par save kar do
+      if (localSessionToken && !evaluated.sessionConflict) {
+        const targetDevId = activeSession?.deviceId || clientDeviceId;
+        const canRebindSecondaryDev =
+          !isRecentLogin &&
+          !evaluated.forceResetLogout &&
+          Boolean(targetDevId) &&
+          !targetDevId.startsWith('RESET_');
+
+        if (
+          evaluated.matchedUser &&
+          (!rawCloudUserToken ||
+            rawCloudUserToken.startsWith('RESET_') ||
+            (rawCloudUserToken !== localSessionToken && !isRecentLogin))
+        ) {
+          const healPayload: Record<string, any> = {
+            active_session_token: localSessionToken,
+            ...(canRebindSecondaryDev
+              ? {
+                  force_logout_at: null,
+                  forced_logout_at: null,
+                  force_password_reset: false,
+                  ...(String(evaluated.matchedUser.device_id || '').startsWith('RESET_')
+                    ? { device_id: targetDevId, user_id: targetDevId }
+                    : {}),
+                }
+              : {}),
+          };
+          callSupabaseProxy({
+            table: 'users',
+            method: 'PATCH',
+            query: buildHealFilter(evaluated.matchedUser),
+            payload: healPayload,
+            timeoutMs: 6000,
+          }).catch(() => null);
+        }
+
+        if (
+          evaluated.matchedClientUser &&
+          (!rawCloudClientToken ||
+            rawCloudClientToken.startsWith('RESET_') ||
+            (rawCloudClientToken !== localSessionToken && !isRecentLogin))
+        ) {
+          const healPayload: Record<string, any> = {
+            active_session_token: localSessionToken,
+            ...(canRebindSecondaryDev
+              ? {
+                  force_logout_at: null,
+                  forced_logout_at: null,
+                  force_password_reset: false,
+                  ...(String(evaluated.matchedClientUser.device_id || '').startsWith('RESET_')
+                    ? { device_id: targetDevId }
+                    : {}),
+                }
+              : {}),
+          };
+          callSupabaseProxy({
+            table: 'client_users',
+            method: 'PATCH',
+            query: buildHealFilter(evaluated.matchedClientUser),
+            payload: healPayload,
+            timeoutMs: 6000,
+          }).catch(() => null);
+        }
+
+        if (
+          canRebindSecondaryDev &&
+          evaluated.matchedSub &&
+          (!String(evaluated.matchedSub.device_id || '').trim() ||
+            String(evaluated.matchedSub.device_id || '').startsWith('RESET_') ||
+            evaluated.matchedSub.force_logout_at ||
+            evaluated.matchedSub.forced_logout_at)
+        ) {
+          callSupabaseProxy({
+            table: 'subscriptions',
+            method: 'PATCH',
+            query: buildHealFilter(evaluated.matchedSub),
+            payload: {
+              device_id: targetDevId,
+              force_logout_at: null,
+              forced_logout_at: null,
+            },
+            timeoutMs: 6000,
+          }).catch(() => null);
+        }
       }
 
       // Sirf tab session conflict logout karo jab cloud par koi *different* non-empty token kisi doosri device se set hua ho aur login ko 15s guzar chuke hon
@@ -2061,8 +2138,10 @@ export default function App() {
     const activeSess = sessionOverride !== undefined ? sessionOverride : authSession;
     if (!activeSess?.verified) return true;
     const isRecentLogin =
-      (activeSess.loggedInAt ? Date.now() - Number(activeSess.loggedInAt) < 15000 : false) ||
-      Date.now() < loginGracePeriodUntilRef.current;
+      (activeSess.loggedInAt
+        ? Math.abs(Date.now() - Number(activeSess.loggedInAt)) < 15000 ||
+          Date.now() < Number(activeSess.loggedInAt)
+        : false) || Date.now() < loginGracePeriodUntilRef.current;
     if (isRecentLogin) return true;
 
     const localToken = String(
@@ -2163,29 +2242,70 @@ export default function App() {
         return false;
       }
 
-      const cloudToken = String(
-        evalRes.matchedUser?.active_session_token ||
-          evalRes.matchedClientUser?.active_session_token ||
-          ''
-      ).trim();
+      const rawUserToken = String(evalRes.matchedUser?.active_session_token || '').trim();
+      const rawClientToken = String(evalRes.matchedClientUser?.active_session_token || '').trim();
 
-      // Single-Device Session Mismatch: agar cloudUser.active_session_token khali/null ho to local token ko cloud par save kar do
-      if (!cloudToken && localToken) {
-        const devFilter = `device_id=eq.${encodeURIComponent(activeSess.deviceId || clientDeviceId)}`;
-        callSupabaseProxy({
-          table: 'users',
-          method: 'PATCH',
-          query: devFilter,
-          payload: { active_session_token: localToken },
-          timeoutMs: 5000,
-        }).catch(() => null);
-        callSupabaseProxy({
-          table: 'client_users',
-          method: 'PATCH',
-          query: devFilter,
-          payload: { active_session_token: localToken },
-          timeoutMs: 5000,
-        }).catch(() => null);
+      const buildVerifyHealFilter = (row: any) => {
+        if (row?.id) return `id=eq.${encodeURIComponent(String(row.id))}`;
+        if (activeSess.email) {
+          return `email=ilike.${encodeURIComponent(activeSess.email.trim().toLowerCase())}`;
+        }
+        return `device_id=eq.${encodeURIComponent(activeSess.deviceId || clientDeviceId)}`;
+      };
+
+      // Single-Device Session Mismatch: agar users ya client_users par active_session_token khali/RESET_OTP ya single-table desync ho to local token ko cloud par save kar do
+      if (localToken && !evalRes.sessionConflict) {
+        const targetDevId = activeSess.deviceId || clientDeviceId;
+        const canRebindSecondaryDev =
+          !evalRes.forceResetLogout && Boolean(targetDevId) && !targetDevId.startsWith('RESET_');
+
+        if (
+          evalRes.matchedUser &&
+          (!rawUserToken || rawUserToken.startsWith('RESET_') || rawUserToken !== localToken)
+        ) {
+          callSupabaseProxy({
+            table: 'users',
+            method: 'PATCH',
+            query: buildVerifyHealFilter(evalRes.matchedUser),
+            payload: {
+              active_session_token: localToken,
+              ...(canRebindSecondaryDev
+                ? {
+                    force_logout_at: null,
+                    forced_logout_at: null,
+                    ...(String(evalRes.matchedUser.device_id || '').startsWith('RESET_')
+                      ? { device_id: targetDevId, user_id: targetDevId }
+                      : {}),
+                  }
+                : {}),
+            },
+            timeoutMs: 5000,
+          }).catch(() => null);
+        }
+
+        if (
+          evalRes.matchedClientUser &&
+          (!rawClientToken || rawClientToken.startsWith('RESET_') || rawClientToken !== localToken)
+        ) {
+          callSupabaseProxy({
+            table: 'client_users',
+            method: 'PATCH',
+            query: buildVerifyHealFilter(evalRes.matchedClientUser),
+            payload: {
+              active_session_token: localToken,
+              ...(canRebindSecondaryDev
+                ? {
+                    force_logout_at: null,
+                    forced_logout_at: null,
+                    ...(String(evalRes.matchedClientUser.device_id || '').startsWith('RESET_')
+                      ? { device_id: targetDevId }
+                      : {}),
+                  }
+                : {}),
+            },
+            timeoutMs: 5000,
+          }).catch(() => null);
+        }
       }
 
       // Sirf tab logout karo jab cloud par koi *different* non-empty active_session_token kisi doosri device se set hua ho
