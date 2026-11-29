@@ -438,8 +438,12 @@ export async function performCleanSupabaseAndStorageSignOut(
   }
 }
 
+export function stripPhoneWhitespaceAndDashes(phone: string = ''): string {
+  return String(phone || '').replace(/[\s\-()]+/g, '').trim();
+}
+
 export function normalizePhoneDigits(phone: string = ''): string {
-  return phone.replace(/[^0-9]/g, '').slice(-10);
+  return stripPhoneWhitespaceAndDashes(phone).replace(/[^0-9]/g, '').slice(-10);
 }
 
 export function formatPakPhone(phone: string = ''): string {
@@ -447,7 +451,47 @@ export function formatPakPhone(phone: string = ''): string {
   if (digits.length === 10 && digits.startsWith('3')) {
     return `0${digits}`;
   }
-  return phone.trim();
+  return String(phone || '').trim();
+}
+
+export function getPakPhoneVariants(phone: string = ''): string[] {
+  const stripped = stripPhoneWhitespaceAndDashes(phone);
+  const digits = normalizePhoneDigits(stripped);
+  const variants: string[] = [];
+
+  if (digits.length === 10 && digits.startsWith('3')) {
+    variants.push(`0${digits}`);
+    variants.push(`+92${digits}`);
+    variants.push(`92${digits}`);
+    variants.push(`0${digits.slice(0, 3)}-${digits.slice(3)}`);
+    variants.push(digits);
+  } else if (digits.length >= 7) {
+    variants.push(digits);
+  }
+  if (stripped && !stripped.includes('@')) {
+    variants.push(stripped);
+  }
+  const trimmed = String(phone || '').trim();
+  if (trimmed && !trimmed.includes('@')) {
+    variants.push(trimmed);
+  }
+
+  return Array.from(new Set(variants.filter(Boolean)));
+}
+
+export function buildPakPhoneOrFilterClauses(
+  phone: string = '',
+  includeWildcard = true
+): string[] {
+  const variants = getPakPhoneVariants(phone);
+  const clauses = variants.map((v) => `phone.eq.${encodeURIComponent(v)}`);
+  if (includeWildcard) {
+    const digits = normalizePhoneDigits(phone);
+    if (digits.length === 10 && digits.startsWith('3')) {
+      clauses.push(`phone.ilike.${encodeURIComponent(`*${digits.slice(0, 3)}*${digits.slice(3)}`)}`);
+    }
+  }
+  return Array.from(new Set(clauses));
 }
 
 export function normalizeCnicDigits(cnic: string = ''): string {
@@ -3416,18 +3460,12 @@ export function buildScopedUserQuery(params: {
     filters.push(`email.ilike.${encodeURIComponent(email)}`);
   }
   const rawPhone = String(params.phone || '').trim();
-  const phoneDigits = normalizePhoneDigits(rawPhone);
   if (rawPhone) {
-    filters.push(`phone.eq.${encodeURIComponent(rawPhone)}`);
-  }
-  if (phoneDigits.length >= 10) {
-    filters.push(`phone.eq.${encodeURIComponent(`0${phoneDigits}`)}`);
-    filters.push(`phone.eq.${encodeURIComponent(`+92${phoneDigits}`)}`);
-    filters.push(`phone.eq.${encodeURIComponent(phoneDigits)}`);
+    filters.push(...buildPakPhoneOrFilterClauses(rawPhone, false));
   }
   const rawCnic = String(params.cnic || '').trim();
   const cnicDigits = normalizeCnicDigits(rawCnic);
-  if (rawCnic) {
+  if (rawCnic && (cnicDigits.length === 13 || rawCnic.includes('-'))) {
     filters.push(`cnic.eq.${encodeURIComponent(rawCnic)}`);
   }
   if (cnicDigits.length === 13) {
@@ -3472,20 +3510,79 @@ export function buildScopedSubscriptionQuery(params: {
     filters.push(`email.ilike.${encodeURIComponent(email)}`);
   }
   const rawPhone = String(params.phone || '').trim();
-  const phoneDigits = normalizePhoneDigits(rawPhone);
   if (rawPhone) {
-    filters.push(`phone.eq.${encodeURIComponent(rawPhone)}`);
-  }
-  if (phoneDigits.length >= 10) {
-    filters.push(`phone.eq.${encodeURIComponent(`0${phoneDigits}`)}`);
-    filters.push(`phone.eq.${encodeURIComponent(`+92${phoneDigits}`)}`);
-    filters.push(`phone.eq.${encodeURIComponent(phoneDigits)}`);
+    filters.push(...buildPakPhoneOrFilterClauses(rawPhone, false));
   }
   const uniqueFilters = Array.from(new Set(filters));
   if (uniqueFilters.length === 0) return null;
   const selectPart = params.select ? `select=${params.select}` : 'select=*';
   const limitPart = `limit=${params.limit ?? 10}`;
   return `or=(${uniqueFilters.join(',')})&${selectPart}&${limitPart}`;
+}
+
+/**
+ * Query BOTH `users` and `client_users` using `.or(...)` with strict 400-safe `.eq` fallback.
+ */
+export async function queryUsersAndClientUsersByOrFilter(params: {
+  primaryClauses: string[];
+  fallbackEqClauses?: string[];
+  limit?: number;
+  timeoutMs?: number;
+}): Promise<{
+  usersRes: { ok: boolean; status: number; data: any[]; error?: string };
+  clientUsersRes: { ok: boolean; status: number; data: any[]; error?: string };
+}> {
+  const limit = params.limit ?? 10;
+  const timeoutMs = params.timeoutMs ?? 8000;
+  const uniquePrimary = Array.from(new Set(params.primaryClauses.filter(Boolean)));
+  const uniqueFallback = Array.from(
+    new Set((params.fallbackEqClauses || params.primaryClauses).filter(Boolean))
+  );
+  if (uniquePrimary.length === 0) {
+    return {
+      usersRes: { ok: true, status: 200, data: [] },
+      clientUsersRes: { ok: true, status: 200, data: [] },
+    };
+  }
+  const primaryQuery = `or=(${uniquePrimary.join(',')})&select=*&limit=${limit}`;
+  const fallbackQuery = `or=(${uniqueFallback.join(',')})&select=*&limit=${limit}`;
+
+  const fetchOne = async (table: 'users' | 'client_users') => {
+    const res = await callSupabaseProxy({
+      table,
+      method: 'GET',
+      query: primaryQuery,
+      timeoutMs,
+    });
+    if (!res.ok && res.status === 400 && fallbackQuery !== primaryQuery) {
+      return callSupabaseProxy({
+        table,
+        method: 'GET',
+        query: fallbackQuery,
+        timeoutMs,
+      });
+    }
+    return res;
+  };
+
+  const [usersRes, clientUsersRes] = await Promise.all([
+    fetchOne('users'),
+    fetchOne('client_users'),
+  ]);
+  return {
+    usersRes: {
+      ok: Boolean(usersRes.ok),
+      status: Number(usersRes.status || 0),
+      data: Array.isArray(usersRes.data) ? usersRes.data : [],
+      error: usersRes.error,
+    },
+    clientUsersRes: {
+      ok: Boolean(clientUsersRes.ok),
+      status: Number(clientUsersRes.status || 0),
+      data: Array.isArray(clientUsersRes.data) ? clientUsersRes.data : [],
+      error: clientUsersRes.error,
+    },
+  };
 }
 
 /**
@@ -3602,17 +3699,13 @@ export async function upsertClientSubscriptionOrder(params: {
   const nowIso = new Date(now).toISOString();
   const cleanDev = String(params.deviceId || '').trim();
   const cleanPhone = String(params.phone || '').trim();
-  const phoneDigits = normalizePhoneDigits(cleanPhone);
 
   const lookupFilters: string[] = [];
   if (cleanDev) {
     lookupFilters.push(`device_id.eq.${encodeURIComponent(cleanDev)}`);
   }
   if (cleanPhone) {
-    lookupFilters.push(`phone.eq.${encodeURIComponent(cleanPhone)}`);
-  }
-  if (phoneDigits.length >= 10) {
-    lookupFilters.push(`phone.eq.${encodeURIComponent(`0${phoneDigits}`)}`);
+    lookupFilters.push(...buildPakPhoneOrFilterClauses(cleanPhone, false));
   }
 
   let existingRow: any = null;
@@ -3729,6 +3822,7 @@ export async function syncUserPasswordAndOtpToCloud(params: {
   smsOtp?: string;
   otpVerified?: boolean;
   emailVerified?: boolean;
+  forcePasswordReset?: boolean;
   preserveActiveSessionToken?: boolean;
   activeSessionToken?: string;
 }): Promise<void> {
@@ -3762,6 +3856,9 @@ export async function syncUserPasswordAndOtpToCloud(params: {
   }
   if (params.emailVerified) {
     payload.email_verified = true;
+  }
+  if (typeof params.forcePasswordReset === 'boolean') {
+    payload.force_password_reset = params.forcePasswordReset;
   }
 
   if (Object.keys(payload).length <= 1) return;

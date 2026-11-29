@@ -6,13 +6,16 @@ import {
   Clock,
   Copy,
   Crown,
+  Lock,
   LogOut,
   Phone,
   RefreshCw,
   Send,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Upload,
+  Zap,
 } from 'lucide-react';
 import bossLionLogoImg from '../assets/images/boss_lion_logo_1791741005749.jpg';
 import {
@@ -327,7 +330,7 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
       return;
     }
     const pkg = selectedPkg || visiblePackages[0];
-    const pkgAmount = Number(amountInput) || pkg?.priceRs || pkg?.price || 3000;
+    const pkgAmount = Number(pkg?.priceRs ?? pkg?.price ?? amountInput ?? 3000);
 
     setIsSubmitting(true);
     setOrderNotice(null);
@@ -372,17 +375,17 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-[#05070B]/95 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-4 overflow-y-auto overflow-x-hidden">
-      <div className="w-full max-w-3xl rounded-2xl bg-[#0C1017] border-2 border-[#F5B738] shadow-2xl p-4 sm:p-5 space-y-4 my-3">
+    <div className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-4 overflow-y-auto overflow-x-hidden">
+      <div className="w-full max-w-3xl rounded-2xl bg-slate-900 border-2 border-[#F5B738] shadow-[0_25px_70px_-15px_rgba(0,0,0,0.95)] p-4 sm:p-5 space-y-4 my-3">
         {/* Header */}
-        <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-3 flex-wrap">
+        <div className="flex items-center justify-between gap-2 border-b border-slate-700/80 pb-3 flex-wrap">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-[#0C0F14] border-2 border-[#F5B738] p-0.5 flex items-center justify-center shrink-0 overflow-hidden">
+            <div className="w-10 h-10 rounded-full bg-gradient-to-br from-amber-500 to-yellow-600 border-2 border-white/25 shadow-lg p-0.5 flex items-center justify-center shrink-0 overflow-hidden">
               <img
                 src={safeLogoSrc}
                 onError={() => setLogoImgFailed(true)}
                 alt="Boss Aluminium"
-                className="w-full h-full object-contain rounded-lg"
+                className="w-full h-full object-contain rounded-full"
               />
             </div>
             <div className="min-w-0">
@@ -404,7 +407,7 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
               type="button"
               onClick={onRefreshCloudStatus}
               disabled={isSyncing}
-              className="boss-flat-btn px-2.5 py-1.5 rounded-lg bg-emerald-500/20 border border-emerald-500/60 text-emerald-300 hover:bg-emerald-500 hover:text-black text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+              className="boss-flat-btn px-2.5 py-1.5 rounded-lg bg-emerald-600/25 border border-emerald-400/60 text-emerald-200 hover:bg-emerald-500 hover:text-black text-[11px] font-bold flex items-center gap-1 cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
               <span>Sync Status</span>
@@ -412,7 +415,7 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
             <button
               type="button"
               onClick={onLogout}
-              className="boss-flat-btn px-2.5 py-1.5 rounded-lg bg-slate-800 text-slate-200 hover:bg-slate-700 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+              className="boss-flat-btn px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-white hover:bg-slate-700 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
             >
               <LogOut className="w-3.5 h-3.5" />
               <span>Logout</span>
@@ -421,31 +424,55 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
         </div>
 
         {/* Active Discount Offer & Packages */}
-        <div className="space-y-2 max-h-[68vh] overflow-y-auto pr-1">
+        <div className="space-y-3 max-h-[68vh] overflow-y-auto pr-1">
           {activeOffer &&
             activeOffer.isActive !== false &&
             activeOffer.isVisible !== false &&
             activeOffer.showBanner !== false && (
-              <div className="p-3 rounded-xl bg-gradient-to-r from-amber-500/20 via-rose-500/20 to-amber-500/20 border border-amber-500/70 space-y-1">
+              <div className="p-3 rounded-xl bg-gradient-to-r from-amber-500/25 via-rose-500/25 to-amber-500/25 border border-amber-400/80 space-y-1">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-600 text-white font-black uppercase">
+                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-gradient-to-r from-purple-600 to-pink-600 text-white font-black uppercase shadow">
                     {activeOffer.badgeText || 'SPECIAL OFFER'}
                   </span>
                   <span className="text-xs font-black text-white">{activeOffer.title}</span>
                   {activeOffer.discountPct && activeOffer.discountPct > 0 && (
-                    <span className="text-[10.5px] font-black text-amber-300 bg-amber-950/70 px-2 py-0.5 rounded border border-amber-500/40">
+                    <span className="text-[10.5px] font-black text-white bg-gradient-to-r from-amber-500 to-yellow-600 px-2 py-0.5 rounded shadow">
                       Save {activeOffer.discountPct}% OFF
                     </span>
                   )}
                 </div>
                 {activeOffer.message && (
-                  <p className="text-[11px] text-slate-200">{activeOffer.message}</p>
+                  <p className="text-[11px] text-slate-100">{activeOffer.message}</p>
                 )}
               </div>
             )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             {visiblePackages.map((pkg, idx) => {
+              const PKG_THEMES = [
+                {
+                  gradient: 'from-amber-500 to-yellow-600',
+                  borderSelected: 'border-amber-400 ring-2 ring-amber-400/50',
+                  Icon: Crown,
+                },
+                {
+                  gradient: 'from-emerald-500 to-teal-600',
+                  borderSelected: 'border-emerald-400 ring-2 ring-emerald-400/50',
+                  Icon: ShieldCheck,
+                },
+                {
+                  gradient: 'from-blue-600 to-indigo-700',
+                  borderSelected: 'border-blue-400 ring-2 ring-blue-400/50',
+                  Icon: Zap,
+                },
+                {
+                  gradient: 'from-purple-600 to-pink-600',
+                  borderSelected: 'border-purple-400 ring-2 ring-purple-400/50',
+                  Icon: Sparkles,
+                },
+              ];
+              const theme = PKG_THEMES[idx % PKG_THEMES.length];
+              const PkgIcon = theme.Icon;
               const price = pkg.priceRs ?? pkg.price ?? 0;
               const origPrice = pkg.originalPriceRs ?? price;
               const discPct =
@@ -464,17 +491,35 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
                     setSelectedPkg(pkg);
                     setAmountInput(String(price));
                   }}
-                  className={`text-left p-3 rounded-xl border transition-all cursor-pointer space-y-1 ${
+                  className={`text-left p-3.5 rounded-2xl border-2 transition-all cursor-pointer space-y-2 shadow-lg ${
                     selected
-                      ? 'bg-amber-500/15 border-[#F5B738] ring-1 ring-[#F5B738]'
-                      : 'bg-[#14181F] border-slate-800 hover:border-slate-600'
+                      ? `bg-slate-800 ${theme.borderSelected}`
+                      : 'bg-slate-800/95 border-slate-700 hover:border-slate-500'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-xs font-black text-white truncate">{pkg.name}</span>
-                    <Crown className="w-3.5 h-3.5 text-[#F5B738] shrink-0" />
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div
+                        className={`w-10 h-10 rounded-full bg-gradient-to-br ${theme.gradient} text-white flex items-center justify-center shrink-0 shadow-md ring-2 ring-white/20`}
+                      >
+                        <PkgIcon className="w-5 h-5 text-white" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs font-black text-white truncate">{pkg.name}</div>
+                        <div className="text-[10px] text-slate-300 font-medium">
+                          {pkg.durationLabel || `${pkg.durationMonths} Month(s)`}
+                        </div>
+                      </div>
+                    </div>
+                    {(pkg.badge || pkg.badgeText) && (
+                      <span
+                        className={`text-[9.5px] px-2 py-0.5 rounded-full bg-gradient-to-r ${theme.gradient} text-white font-black uppercase shrink-0 shadow`}
+                      >
+                        {pkg.badge || pkg.badgeText}
+                      </span>
+                    )}
                   </div>
-                  <div className="flex items-baseline gap-1.5 flex-wrap">
+                  <div className="flex items-baseline gap-1.5 flex-wrap pt-0.5">
                     <span className={`text-lg font-black ${hasDiscount ? 'text-emerald-400' : 'text-[#F5B738]'}`}>
                       Rs. {price.toLocaleString()}
                     </span>
@@ -483,15 +528,20 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
                         <span className="text-[11px] line-through text-slate-400">
                           Rs. {origPrice.toLocaleString()}
                         </span>
-                        <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-rose-600 text-white font-black">
+                        <span
+                          className={`text-[9.5px] px-1.5 py-0.5 rounded-full bg-gradient-to-r ${theme.gradient} text-white font-black shadow`}
+                        >
                           {discPct}% OFF
                         </span>
                       </>
                     )}
                   </div>
-                  <div className="text-[10px] text-slate-400">
-                    {pkg.durationLabel || `${pkg.durationMonths} Month(s)`}
-                  </div>
+                  {selected && (
+                    <div className="inline-flex items-center gap-1 text-[10px] font-black text-white bg-emerald-600/90 px-2 py-0.5 rounded-full">
+                      <CheckCircle2 className="w-3 h-3 text-white" />
+                      <span>Selected Plan</span>
+                    </div>
+                  )}
                 </button>
               );
             })}
@@ -504,11 +554,11 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
               .map((acc, i) => (
                 <div
                   key={acc.id || i}
-                  className="p-2.5 rounded-xl bg-[#14181F] border border-slate-800 space-y-1 text-[11px]"
+                  className="p-2.5 rounded-xl bg-slate-800/95 border border-slate-700 space-y-1 text-[11px]"
                 >
                   <div className="font-bold text-[#F5B738] truncate">{acc.bankName}</div>
-                  <div className="text-slate-300 truncate">{acc.accountTitle}</div>
-                  <div className="flex items-center justify-between gap-1 bg-[#0C1017] px-2 py-1 rounded border border-slate-800 font-mono">
+                  <div className="text-slate-200 truncate">{acc.accountTitle}</div>
+                  <div className="flex items-center justify-between gap-1 bg-slate-900 px-2 py-1 rounded border border-slate-700 font-mono">
                     <span className="text-emerald-400 font-bold truncate text-[10.5px]">
                       {acc.accountNumber}
                     </span>
@@ -529,14 +579,14 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
           </div>
 
           {activeOrder && (
-            <div className="p-3 rounded-xl bg-amber-950/30 border border-[#F5B738]/60 text-xs flex items-center justify-between gap-2 flex-wrap">
+            <div className="p-3 rounded-xl bg-slate-800 border border-[#F5B738]/70 text-xs flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-2">
                 {activeOrder.status === 'PENDING' ? (
                   <Clock className="w-4 h-4 text-amber-400 animate-spin shrink-0" />
                 ) : (
                   <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
                 )}
-                <span className="text-slate-200">
+                <span className="text-slate-100">
                   Order TID <strong className="font-mono text-[#F5B738]">{activeOrder.tid}</strong> ·{' '}
                   <strong>{activeOrder.status}</strong>
                 </span>
@@ -544,7 +594,7 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
               <button
                 type="button"
                 onClick={checkOrder}
-                className="px-2.5 py-1 rounded bg-[#14181F] border border-slate-700 text-[11px] font-bold text-white cursor-pointer"
+                className="px-2.5 py-1 rounded bg-slate-900 border border-slate-600 text-[11px] font-bold text-white cursor-pointer"
               >
                 Check Order
               </button>
@@ -552,7 +602,7 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
           )}
 
           {orderNotice && (
-            <div className="p-2.5 rounded-xl bg-[#14181F] border border-[#F5B738]/60 text-xs text-amber-200">
+            <div className="p-2.5 rounded-xl bg-slate-800 border border-[#F5B738]/70 text-xs text-amber-200">
               {orderNotice}
             </div>
           )}
@@ -560,7 +610,7 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
           {/* TID + Amount + Receipt Screenshot Form */}
           <form
             onSubmit={handleSubmitTid}
-            className="p-3.5 rounded-xl bg-[#14181F] border border-[#F5B738]/50 space-y-2.5 text-xs"
+            className="p-3.5 rounded-xl bg-slate-800/95 border border-[#F5B738]/60 space-y-2.5 text-xs"
           >
             <div className="font-black text-[#F5B738] flex items-center gap-1.5">
               <ShieldCheck className="w-4 h-4" />
@@ -582,15 +632,24 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
                   ))}
               </select>
 
-              <input
-                type="number"
-                value={amountInput}
-                onChange={(e) => setAmountInput(e.target.value)}
-                placeholder="Amount (Rs.)"
-                min={1}
-                className="px-3 py-2 rounded-lg bg-[#0C1017] border border-slate-700 text-emerald-300 font-mono font-bold text-xs outline-none"
-                required
-              />
+              <div
+                className="relative flex items-center rounded-lg bg-[#0C1017] border border-slate-700/80 opacity-95 cursor-not-allowed"
+                title="Locked package price — select a package above to change"
+              >
+                <input
+                  type="text"
+                  readOnly
+                  tabIndex={-1}
+                  aria-readonly="true"
+                  value={`Rs. ${Number(
+                    selectedPkg?.priceRs ?? selectedPkg?.price ?? amountInput ?? 0
+                  ).toLocaleString()}`}
+                  placeholder="Amount (Rs.)"
+                  className="w-full px-3 py-2 pr-8 rounded-lg bg-transparent text-emerald-300 font-mono font-bold text-xs outline-none cursor-not-allowed select-none pointer-events-none"
+                  required
+                />
+                <Lock className="w-3.5 h-3.5 text-emerald-400/80 absolute right-2.5 pointer-events-none shrink-0" />
+              </div>
 
               <input
                 type="text"

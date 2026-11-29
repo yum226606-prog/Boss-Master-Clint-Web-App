@@ -10,6 +10,7 @@ import {
   Cloud,
   Copy,
   CreditCard,
+  Crown,
   Eye,
   EyeOff,
   FileText,
@@ -25,6 +26,7 @@ import {
   Send,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Store,
   Trash2,
   Upload,
@@ -373,9 +375,9 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
       showToast('Transaction ID (TID) darj karein.');
       return;
     }
-    const pkg = selectedPkg || packages[0];
+    const pkg = selectedPkg || visiblePackages[0] || packages[0];
     if (!pkg) return;
-    const amountVal = Number(amountInput) || pkg.priceRs || pkg.price || 3000;
+    const amountVal = Number(pkg.priceRs ?? pkg.price ?? amountInput ?? 3000);
     setIsSubmittingOrder(true);
     try {
       const res = await upsertClientSubscriptionOrder({
@@ -1047,10 +1049,10 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
   ]);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-2 sm:p-4 overflow-y-auto no-print">
-      <div className="w-full max-w-4xl rounded-2xl bg-[#0C1017] border-2 border-[#F5B738] shadow-2xl overflow-hidden my-2 flex flex-col max-h-[92vh]">
+    <div className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-md flex items-center justify-center p-2 sm:p-4 overflow-y-auto no-print">
+      <div className="w-full max-w-4xl rounded-2xl bg-slate-900 border-2 border-[#F5B738] shadow-[0_25px_70px_-15px_rgba(0,0,0,0.95)] overflow-hidden my-2 flex flex-col max-h-[92vh]">
         {/* Modal Header (Strictly NO Device ID / IP / MAC / UUID shown) */}
-        <div className="px-4 py-3 bg-gradient-to-r from-[#121822] via-[#171E2B] to-[#121822] border-b border-[#F5B738]/40 flex items-center justify-between gap-2.5 shrink-0">
+        <div className="px-4 py-3 bg-gradient-to-r from-slate-900 via-slate-800 to-slate-900 border-b border-[#F5B738]/40 flex items-center justify-between gap-2.5 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-10 h-10 rounded-xl bg-[#0C0F14] border-2 border-[#F5B738] p-0.5 flex items-center justify-center shrink-0 overflow-hidden">
               <img
@@ -1226,6 +1228,30 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
               {/* Packages Cards Grid */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 {visiblePackages.map((pkg, idx) => {
+                  const PKG_THEMES = [
+                    {
+                      gradient: 'from-amber-500 to-yellow-600',
+                      borderSelected: 'border-amber-400 ring-2 ring-amber-400/50',
+                      Icon: Crown,
+                    },
+                    {
+                      gradient: 'from-emerald-500 to-teal-600',
+                      borderSelected: 'border-emerald-400 ring-2 ring-emerald-400/50',
+                      Icon: ShieldCheck,
+                    },
+                    {
+                      gradient: 'from-blue-600 to-indigo-700',
+                      borderSelected: 'border-blue-400 ring-2 ring-blue-400/50',
+                      Icon: Zap,
+                    },
+                    {
+                      gradient: 'from-purple-600 to-pink-600',
+                      borderSelected: 'border-purple-400 ring-2 ring-purple-400/50',
+                      Icon: Sparkles,
+                    },
+                  ];
+                  const theme = PKG_THEMES[idx % PKG_THEMES.length];
+                  const PkgIcon = theme.Icon;
                   const curPrice = pkg.priceRs ?? pkg.price ?? 0;
                   const origPrice = pkg.originalPriceRs ?? curPrice;
                   const discPct =
@@ -1239,24 +1265,33 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
                   return (
                     <div
                       key={pkg.id || idx}
-                      className={`p-3.5 rounded-xl bg-[#141A24] border flex flex-col justify-between space-y-2.5 ${
+                      className={`p-3.5 rounded-2xl bg-slate-800/95 border-2 shadow-lg flex flex-col justify-between space-y-3 ${
                         isChosen
-                          ? 'border-[#F5B738] ring-1 ring-[#F5B738]'
+                          ? theme.borderSelected
                           : hasDiscount
-                          ? 'border-amber-500/60'
-                          : 'border-slate-800'
+                          ? 'border-amber-500/70'
+                          : 'border-slate-700 hover:border-slate-500'
                       }`}
                     >
-                      <div className="space-y-1.5">
-                        <div className="flex items-start justify-between gap-1.5">
-                          <div>
-                            <div className="font-black text-white text-sm">{pkg.name}</div>
-                            <span className="text-[10px] text-slate-400 font-mono uppercase">
-                              {pkg.planCode}
-                            </span>
+                      <div className="space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div
+                              className={`w-10 h-10 rounded-full bg-gradient-to-br ${theme.gradient} text-white flex items-center justify-center shrink-0 shadow-md ring-2 ring-white/20`}
+                            >
+                              <PkgIcon className="w-5 h-5 text-white" />
+                            </div>
+                            <div className="min-w-0">
+                              <div className="font-black text-white text-sm truncate">{pkg.name}</div>
+                              <span className="text-[10px] text-slate-300 font-mono uppercase">
+                                {pkg.planCode}
+                              </span>
+                            </div>
                           </div>
                           {(pkg.badge || pkg.badgeText) && (
-                            <span className="text-[10px] px-2 py-0.5 rounded bg-amber-500 text-black font-extrabold">
+                            <span
+                              className={`text-[10px] px-2.5 py-0.5 rounded-full bg-gradient-to-r ${theme.gradient} text-white font-black shrink-0 shadow`}
+                            >
                               {pkg.badge || pkg.badgeText}
                             </span>
                           )}
@@ -1271,22 +1306,24 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
                           </span>
                           {hasDiscount && (
                             <>
-                              <span className="text-xs line-through text-slate-500">
+                              <span className="text-xs line-through text-slate-400">
                                 Rs. {origPrice.toLocaleString()}
                               </span>
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-600 text-white font-black">
+                              <span
+                                className={`text-[10px] px-2 py-0.5 rounded-full bg-gradient-to-r ${theme.gradient} text-white font-black shadow`}
+                              >
                                 {discPct}% OFF
                               </span>
                             </>
                           )}
                         </div>
-                        <div className="text-[10.5px] text-slate-400">
+                        <div className="text-[10.5px] text-slate-300 font-medium">
                           Duration: {pkg.durationLabel || `${pkg.durationMonths} Month(s)`}
                         </div>
-                        <ul className="space-y-1 pt-1.5 border-t border-slate-800 text-[11px] text-slate-300">
+                        <ul className="space-y-1 pt-2 border-t border-slate-700/80 text-[11px] text-slate-200">
                           {(pkg.features || []).map((f, fi) => (
                             <li key={fi} className="flex items-start gap-1.5">
-                              <Check className="w-3 h-3 text-emerald-400 shrink-0 mt-0.5" />
+                              <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
                               <span>{f}</span>
                             </li>
                           ))}
@@ -1300,10 +1337,10 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
                           const el = document.getElementById('hub-tid-box');
                           el?.scrollIntoView({ behavior: 'smooth' });
                         }}
-                        className={`boss-flat-btn w-full py-2 rounded-lg font-black text-xs cursor-pointer ${
+                        className={`boss-flat-btn w-full py-2.5 rounded-xl font-black text-xs cursor-pointer shadow ${
                           isChosen
-                            ? 'bg-emerald-500 text-black'
-                            : 'bg-[#F5B738] hover:bg-amber-400 text-black'
+                            ? 'bg-gradient-to-r from-emerald-500 to-teal-600 text-white'
+                            : `bg-gradient-to-r ${theme.gradient} text-white hover:brightness-110`
                         }`}
                       >
                         {isChosen ? '✓ Plan Selected' : `Select Plan (Rs. ${curPrice.toLocaleString()})`}
@@ -1426,15 +1463,24 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
                       ))}
                   </select>
 
-                  <input
-                    type="number"
-                    min={1}
-                    value={amountInput}
-                    onChange={(e) => setAmountInput(e.target.value)}
-                    placeholder="Amount (Rs.)"
-                    className="px-3 py-2 rounded-lg bg-[#0C1017] border border-slate-700 text-emerald-300 font-mono font-bold text-xs outline-none"
-                    required
-                  />
+                  <div
+                    className="relative flex items-center rounded-lg bg-[#0C1017] border border-slate-700/80 opacity-95 cursor-not-allowed"
+                    title="Locked package price — select a package above to change"
+                  >
+                    <input
+                      type="text"
+                      readOnly
+                      tabIndex={-1}
+                      aria-readonly="true"
+                      value={`Rs. ${Number(
+                        selectedPkg?.priceRs ?? selectedPkg?.price ?? amountInput ?? 0
+                      ).toLocaleString()}`}
+                      placeholder="Amount (Rs.)"
+                      className="w-full px-3 py-2 pr-8 rounded-lg bg-transparent text-emerald-300 font-mono font-bold text-xs outline-none cursor-not-allowed select-none pointer-events-none"
+                      required
+                    />
+                    <Lock className="w-3.5 h-3.5 text-emerald-400/80 absolute right-2.5 pointer-events-none shrink-0" />
+                  </div>
 
                   <input
                     type="text"

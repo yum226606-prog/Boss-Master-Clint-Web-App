@@ -36,6 +36,7 @@ import {
 import {
   BiometricBinding,
   BossUserRole,
+  buildPakPhoneOrFilterClauses,
   clearBiometricBinding,
   ClientAuthSession,
   compressImageToDataUrl,
@@ -55,6 +56,7 @@ import {
   getDeviceModelName,
   getOrCreateClientDeviceId,
   getOrCreateDeviceMacFingerprint,
+  getPakPhoneVariants,
   hashPasswordSha256,
   isManualLoggedOut,
   isOwnerIdentity,
@@ -66,6 +68,7 @@ import {
   normalizePhoneDigits,
   parseTimestampMs,
   performCleanSupabaseAndStorageSignOut,
+  queryUsersAndClientUsersByOrFilter,
   requestMandatoryGpsLocation,
   resolveUserRole,
   sanitizeImageUrl,
@@ -76,6 +79,7 @@ import {
   setManualLoggedOut,
   sortRowsByLatestTimestamp,
   StoredGpsLocation,
+  stripPhoneWhitespaceAndDashes,
   syncEmailOtpVerifiedStatus,
   syncGpsToSupabaseUser,
   syncUserPasswordAndOtpToCloud,
@@ -358,8 +362,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
     matchedLabels: string[];
   } | null>(null);
 
-  // Forgot Password Modal State
+  // Forgot Password / Admin Force Password Reset Modal State
   const [showForgotPasswordModal, setShowForgotPasswordModal] = useState(false);
+  const [fpForceResetMode, setFpForceResetMode] = useState(false);
   const [fpStep, setFpStep] = useState<'IDENTIFY' | 'OTP' | 'NEW_PASSWORD'>('IDENTIFY');
   const [fpIdentifier, setFpIdentifier] = useState('');
   const [fpOtpInput, setFpOtpInput] = useState('');
@@ -2421,67 +2426,66 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
     skipPasswordCheck?: boolean;
     enrollBiometric?: boolean;
     bindOnlyStayOnLogin?: boolean;
+    afterForcePasswordReset?: boolean;
   }): Promise<boolean> => {
     const rawId = opts.identifier.trim();
-    const phoneDigits = normalizePhoneDigits(rawId);
-    const cnicDigits = normalizeCnicDigits(rawId);
-    const isEmailInput = rawId.includes('@');
+    const lowerId = rawId.toLowerCase();
+    const isEmailInput = lowerId.includes('@');
+    const strippedInput = isEmailInput ? lowerId : stripPhoneWhitespaceAndDashes(lowerId);
+    const allDigits = isEmailInput ? '' : normalizeCnicDigits(strippedInput);
+    const isStrictCnic =
+      !isEmailInput &&
+      !strippedInput.startsWith('+') &&
+      (allDigits.length === 13 || /^\d{5}-\d{7}-\d$/.test(rawId));
+    const phoneDigits = !isEmailInput && !isStrictCnic ? normalizePhoneDigits(strippedInput) : '';
+    const cnicDigits = !isEmailInput && isStrictCnic ? allDigits : '';
 
-    if (!rawId || (!isEmailInput && phoneDigits.length < 7 && cnicDigits.length < 10)) {
+    if (!rawId || (!isEmailInput && phoneDigits.length < 7 && cnicDigits.length < 13)) {
       setErrorMsg('Apna registered Mobile Number, Email ya CNIC darj karein.');
       return false;
     }
 
-    const formattedPhone = formatPakPhone(rawId);
-    const formattedCnic = cnicDigits.length === 13 ? formatPakCnic(rawId) : rawId;
+    const formattedPhone = phoneDigits.length >= 7 ? formatPakPhone(strippedInput) : '';
+    const formattedCnic = cnicDigits.length === 13 ? formatPakCnic(cnicDigits) : rawId;
 
-    // Targeted OR search ONLY for matching email, phone, or CNIC (never downloads all users / 5MB full table)
+    // Targeted OR search across BOTH users and client_users (case-insensitive email, all Pakistani phone variants, formatted/raw CNIC)
     const orFilters: string[] = [];
+    const fallbackEqFilters: string[] = [];
     const subPhoneFilters: string[] = [];
     if (isEmailInput) {
-      orFilters.push(`email.ilike.${encodeURIComponent(rawId.toLowerCase())}`);
+      const emailFilter = `email.ilike.${encodeURIComponent(lowerId)}`;
+      orFilters.push(emailFilter);
+      fallbackEqFilters.push(emailFilter);
+    } else if (isStrictCnic) {
+      const cnicEq1 = `cnic.eq.${encodeURIComponent(formattedCnic)}`;
+      const cnicEq2 = `cnic.eq.${encodeURIComponent(cnicDigits)}`;
+      orFilters.push(
+        cnicEq1,
+        cnicEq2,
+        `cnic.ilike.${encodeURIComponent(
+          `*${cnicDigits.slice(0, 5)}*${cnicDigits.slice(5, 12)}*${cnicDigits.slice(12)}`
+        )}`
+      );
+      fallbackEqFilters.push(cnicEq1, cnicEq2);
+    } else {
+      const phoneEqClauses = buildPakPhoneOrFilterClauses(strippedInput, false);
+      const phoneAllClauses = buildPakPhoneOrFilterClauses(strippedInput, true);
+      orFilters.push(...phoneAllClauses);
+      fallbackEqFilters.push(...phoneEqClauses);
+      subPhoneFilters.push(...phoneEqClauses);
     }
-    if (formattedPhone) {
-      const f = `phone.eq.${encodeURIComponent(formattedPhone)}`;
-      orFilters.push(f);
-      subPhoneFilters.push(f);
-    }
-    if (rawId !== formattedPhone && !isEmailInput) {
-      const f = `phone.eq.${encodeURIComponent(rawId)}`;
-      orFilters.push(f);
-      if (phoneDigits.length >= 7) {
-        subPhoneFilters.push(f);
-      }
-    }
-    if (phoneDigits.length >= 10) {
-      const eq0 = `phone.eq.${encodeURIComponent(`0${phoneDigits}`)}`;
-      const eq92 = `phone.eq.${encodeURIComponent(`+92${phoneDigits}`)}`;
-      const eqRaw = `phone.eq.${encodeURIComponent(phoneDigits)}`;
-      orFilters.push(eq0, eq92, eqRaw);
-      subPhoneFilters.push(eq0, eq92);
-    }
-    if (cnicDigits.length >= 10) {
-      orFilters.push(`cnic.eq.${encodeURIComponent(formattedCnic)}`);
-      orFilters.push(`cnic.eq.${encodeURIComponent(cnicDigits)}`);
-    }
-    const orQuery = `or=(${Array.from(new Set(orFilters)).join(',')})&select=*&limit=5`;
+
     const uniqueSubPhoneFilters = Array.from(new Set(subPhoneFilters));
     const subOrQuery =
       uniqueSubPhoneFilters.length > 0
-        ? `or=(${uniqueSubPhoneFilters.join(',')})&select=*&limit=5`
+        ? `or=(${uniqueSubPhoneFilters.join(',')})&select=*&limit=10`
         : null;
 
-    const [directUserRes, clientUsersRes, initialSubRes, masterCfg, publicIp, serverNowMs] = await Promise.all([
-      callSupabaseProxy({
-        table: 'users',
-        method: 'GET',
-        query: orQuery,
-        timeoutMs: 8000,
-      }),
-      callSupabaseProxy({
-        table: 'client_users',
-        method: 'GET',
-        query: orQuery,
+    const [multiTableRes, initialSubRes, masterCfg, publicIp, serverNowMs] = await Promise.all([
+      queryUsersAndClientUsersByOrFilter({
+        primaryClauses: orFilters,
+        fallbackEqClauses: fallbackEqFilters,
+        limit: 10,
         timeoutMs: 8000,
       }),
       subOrQuery
@@ -2496,6 +2500,8 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       getClientPublicIpAddress(),
       fetchSupabaseServerTimeMs(),
     ]);
+    const directUserRes = multiTableRes.usersRes;
+    const clientUsersRes = multiTableRes.clientUsersRes;
 
     let directSubRes = initialSubRes;
     const firstMatchedUser = Array.isArray(directUserRes.data) ? directUserRes.data[0] : null;
@@ -2515,30 +2521,32 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         subFallbackFilters.push(`device_id.eq.${encodeURIComponent(resolvedSubDev)}`);
       }
       if (resolvedSubPhone) {
-        subFallbackFilters.push(`phone.eq.${encodeURIComponent(resolvedSubPhone)}`);
+        subFallbackFilters.push(...buildPakPhoneOrFilterClauses(resolvedSubPhone, false));
       }
       if (subFallbackFilters.length > 0) {
         directSubRes = await callSupabaseProxy({
           table: 'subscriptions',
           method: 'GET',
-          query: `or=(${Array.from(new Set(subFallbackFilters)).join(',')})&select=*&limit=5`,
+          query: `or=(${Array.from(new Set(subFallbackFilters)).join(',')})&select=*&limit=10`,
           timeoutMs: 7000,
         });
       }
     }
+
+    const phoneVariantSet =
+      !isEmailInput && !isStrictCnic
+        ? new Set(getPakPhoneVariants(strippedInput).map((v) => v.toLowerCase()))
+        : null;
 
     const matchesIdentity = (rec: any) => {
       if (!rec || typeof rec !== 'object') return false;
       const rPhone = normalizePhoneDigits(rec.phone || '');
       const rEmail = String(rec.email || '').trim().toLowerCase();
       const rCnic = normalizeCnicDigits(rec.cnic || '');
-      if (isEmailInput && rEmail && rEmail === rawId.toLowerCase()) return true;
+      if (isEmailInput && rEmail && rEmail === lowerId) return true;
       if (phoneDigits.length >= 10 && rPhone && rPhone === phoneDigits) return true;
-      if (cnicDigits.length >= 13 && rCnic && rCnic === cnicDigits) return true;
-      if (
-        formattedPhone &&
-        String(rec.phone || '').trim().toLowerCase() === formattedPhone.toLowerCase()
-      ) {
+      if (cnicDigits.length === 13 && rCnic && rCnic === cnicDigits) return true;
+      if (phoneVariantSet && phoneVariantSet.has(String(rec.phone || '').trim().toLowerCase())) {
         return true;
       }
       return false;
@@ -2559,18 +2567,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       ? masterCfg.userAccessControl
       : Object.values(masterCfg?.userAccessControl || {});
 
-    const matchedUser =
-      directUsers.find(matchesIdentity) ||
-      directUsers[0] ||
-      null;
-    const matchedClientUser =
-      clientUsersList.find(matchesIdentity) ||
-      clientUsersList[0] ||
-      null;
-    const matchedSub =
-      directSubs.find(matchesIdentity) ||
-      directSubs[0] ||
-      null;
+    const matchedUser = directUsers.find(matchesIdentity) || null;
+    const matchedClientUser = clientUsersList.find(matchesIdentity) || null;
+    const matchedSub = directSubs.find(matchesIdentity) || null;
     const matchedUac: any = uacList.find(matchesIdentity) || null;
 
     const resolvedRole: BossUserRole = resolveUserRole({
@@ -2682,9 +2681,152 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       return false;
     }
 
-    // Password verification (when account has a password_hash stored)
+    // Mandatory Admin Reset Check: bypass old password / 4455 and route directly to Email OTP + New Password
+    const isTruthyResetFlag = (v: any) =>
+      v === true || String(v ?? '').trim().toLowerCase() === 'true';
+    const requiresForcePasswordReset =
+      !opts.afterForcePasswordReset &&
+      !isOwner &&
+      (isTruthyResetFlag(matchedUser?.force_password_reset) ||
+        isTruthyResetFlag(matchedClientUser?.force_password_reset) ||
+        isTruthyResetFlag(matchedSub?.force_password_reset));
+
+    if (requiresForcePasswordReset) {
+      const accountEmail = targetEmailCheck.trim().toLowerCase();
+      if (!accountEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(accountEmail)) {
+        setErrorMsg(
+          'Admin ne aapka Password Reset kiya hai, lekin is account par valid Email registered nahi hai. Boss Admin se rabta karein.'
+        );
+        return false;
+      }
+
+      const accountPhone = targetPhoneCheck.trim();
+      const accountName = String(
+        matchedUser?.name || matchedClientUser?.name || matchedSub?.user_name || 'Valued Client'
+      ).trim();
+      const accountDeviceId = String(
+        matchedUser?.device_id || matchedClientUser?.device_id || activeDeviceId || ''
+      ).trim();
+
+      const fpUFilter = buildRowPatchFilter(
+        matchedUser,
+        `email=ilike.${encodeURIComponent(accountEmail)}`
+      );
+      const fpCuFilter = buildRowPatchFilter(
+        matchedClientUser,
+        `email=ilike.${encodeURIComponent(accountEmail)}`
+      );
+
+      const fallbackOtp = generateSixDigitOtp();
+      const nowMs = Date.now();
+      const expiresAtMs = nowMs + 10 * 60 * 1000;
+      const nowIsoReset = new Date(nowMs).toISOString();
+      const expiresAtIso = new Date(expiresAtMs).toISOString();
+      const resetSessionToken = `RESET_OTP:${fallbackOtp}:${expiresAtMs}`;
+
+      const [sbOtp] = await Promise.all([
+        sendSupabaseEmailOtp(accountEmail, {
+          name: accountName,
+          phone: accountPhone,
+          device_id: accountDeviceId,
+        }),
+        callSupabaseProxy({
+          table: 'otp_codes',
+          method: 'POST',
+          upsert: false,
+          payload: {
+            email: accountEmail,
+            phone: accountPhone,
+            device_id: accountDeviceId,
+            otp_code: fallbackOtp,
+            code: fallbackOtp,
+            purpose: 'PASSWORD_RESET',
+            status: 'PENDING',
+            expires_at: expiresAtIso,
+            created_at: nowIsoReset,
+          },
+          timeoutMs: 6000,
+        }).catch(() => ({ ok: false })),
+        matchedUser
+          ? callSupabaseProxy({
+              table: 'users',
+              method: 'PATCH',
+              query: fpUFilter,
+              payload: {
+                active_session_token: resetSessionToken,
+                otp_code: fallbackOtp,
+                email_otp: fallbackOtp,
+              },
+              timeoutMs: 6000,
+            }).catch(() => ({ ok: false }))
+          : Promise.resolve({ ok: false }),
+        matchedClientUser
+          ? callSupabaseProxy({
+              table: 'client_users',
+              method: 'PATCH',
+              query: fpCuFilter,
+              payload: {
+                active_session_token: resetSessionToken,
+                otp_code: fallbackOtp,
+                email_otp: fallbackOtp,
+              },
+              timeoutMs: 6000,
+            }).catch(() => ({ ok: false }))
+          : Promise.resolve({ ok: false }),
+        callSupabaseProxy({
+          table: 'subscriptions',
+          method: 'PATCH',
+          query: accountDeviceId && !accountDeviceId.startsWith('RESET_')
+            ? `device_id=eq.${encodeURIComponent(accountDeviceId)}`
+            : `email=ilike.${encodeURIComponent(accountEmail)}`,
+          payload: {
+            otp_code: fallbackOtp,
+            email_otp: fallbackOtp,
+          },
+          timeoutMs: 6000,
+        }).catch(() => ({ ok: false })),
+      ]);
+
+      setFpForceResetMode(true);
+      setFpIdentifier(accountEmail || rawId);
+      setFpMatchedAccount({
+        matchedUser,
+        matchedClientUser,
+        email: accountEmail,
+        phone: accountPhone,
+        name: accountName,
+        deviceId: accountDeviceId,
+        userFilter: fpUFilter,
+        clientUserFilter: fpCuFilter,
+      });
+      setFpOtpInput('');
+      setFpNewPassword('');
+      setFpConfirmPassword('');
+      setShowFpNewPassword(false);
+      setShowFpConfirmPassword(false);
+      setFpError(null);
+      const maskedEmail = maskEmailForDisplay(accountEmail);
+      setFpInfo(
+        sbOtp.ok
+          ? `Admin ne aapka Device / Password Reset kiya hai. Aapke registered Email (${maskedEmail}) par 6-digit OTP bhej diya gaya hai — OTP verify karke apna naya Password set karein.`
+          : `Admin ne aapka Device / Password Reset kiya hai. Email delivery busy (${sbOtp.error || 'rate limit'}) — 60s baad Resend karein ya Admin Panel se (${maskedEmail}) ka OTP darj karein.`
+      );
+      setFpResendCooldownSec(60);
+      setFpStep('OTP');
+      setShowForgotPasswordModal(true);
+      return false;
+    }
+
+    // Password verification (when account has a password_hash or plain password stored)
     const storedHash = String(
       matchedUser?.password_hash || matchedClientUser?.password_hash || ''
+    ).trim();
+    const storedPlain = String(
+      matchedUser?.plain_password ||
+        matchedUser?.password ||
+        matchedClientUser?.plain_password ||
+        matchedClientUser?.password ||
+        ''
     ).trim();
     if (!opts.skipPasswordCheck) {
       if (storedHash) {
@@ -2694,6 +2836,15 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         }
         const enteredHash = await hashPasswordSha256(opts.password);
         if (enteredHash !== storedHash) {
+          setErrorMsg('Password ghalat hai. Apna sahih Password darj karein.');
+          return false;
+        }
+      } else if (storedPlain) {
+        if (!opts.password.trim()) {
+          setErrorMsg('Apna Account Password darj karein.');
+          return false;
+        }
+        if (opts.password !== storedPlain) {
           setErrorMsg('Password ghalat hai. Apna sahih Password darj karein.');
           return false;
         }
@@ -2872,7 +3023,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
     } else if (isDeviceResetOrUnbound) {
       // Admin triggered Device Reset (RESET_... / null / empty): smoothly allow login & bind activeDeviceId across all 3 tables
       await Promise.all([
-        loginUserFilter
+        matchedUser && loginUserFilter
           ? callSupabaseProxy({
               table: 'users',
               method: 'PATCH',
@@ -2883,6 +3034,32 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
                 ...commonTelemetryPayload,
               },
               timeoutMs: 7000,
+            }).catch(() => null)
+          : !matchedUser && (matchedClientUser || matchedSub)
+          ? callSupabaseProxy({
+              table: 'users',
+              method: 'POST',
+              upsert: true,
+              payload: {
+                device_id: activeDeviceId,
+                user_id: activeDeviceId,
+                name: String(
+                  matchedClientUser?.name || matchedSub?.user_name || matchedUac?.name || 'Valued Client'
+                ),
+                company_name: String(matchedClientUser?.company_name || ''),
+                email: targetEmailCheck,
+                phone: targetPhoneCheck,
+                cnic: targetCnicCheck,
+                shop_address: String(matchedClientUser?.shop_address || ''),
+                ...(storedHash ? { password_hash: storedHash } : {}),
+                ...(storedPlain ? { password: storedPlain, plain_password: storedPlain } : {}),
+                otp_verified: Boolean(matchedClientUser?.otp_verified ?? true),
+                email_verified: Boolean(matchedClientUser?.email_verified ?? true),
+                force_password_reset: false,
+                ...commonTelemetryPayload,
+                created_at: matchedClientUser?.created_at || matchedSub?.created_at || nowIso,
+              },
+              timeoutMs: 8000,
             }).catch(() => null)
           : Promise.resolve(null),
         loginClientFilter
@@ -2926,8 +3103,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       );
       return false;
     } else {
+      const targetUserSyncDevId = cloudDeviceId || activeDeviceId;
       await Promise.all([
-        loginUserFilter
+        matchedUser && loginUserFilter
           ? callSupabaseProxy({
               table: 'users',
               method: 'PATCH',
@@ -2938,6 +3116,32 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
               },
               timeoutMs: 6000,
             }).catch(() => {})
+          : !matchedUser && (matchedClientUser || matchedSub)
+          ? callSupabaseProxy({
+              table: 'users',
+              method: 'POST',
+              upsert: true,
+              payload: {
+                device_id: targetUserSyncDevId,
+                user_id: targetUserSyncDevId,
+                name: String(
+                  matchedClientUser?.name || matchedSub?.user_name || matchedUac?.name || 'Valued Client'
+                ),
+                company_name: String(matchedClientUser?.company_name || ''),
+                email: targetEmailCheck,
+                phone: targetPhoneCheck,
+                cnic: targetCnicCheck,
+                shop_address: String(matchedClientUser?.shop_address || ''),
+                ...(storedHash ? { password_hash: storedHash } : {}),
+                ...(storedPlain ? { password: storedPlain, plain_password: storedPlain } : {}),
+                otp_verified: Boolean(matchedClientUser?.otp_verified ?? true),
+                email_verified: Boolean(matchedClientUser?.email_verified ?? true),
+                force_password_reset: false,
+                ...commonTelemetryPayload,
+                created_at: matchedClientUser?.created_at || matchedSub?.created_at || nowIso,
+              },
+              timeoutMs: 8000,
+            }).catch(() => null)
           : Promise.resolve(null),
         loginClientFilter
           ? callSupabaseProxy({
@@ -3358,6 +3562,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
   // FORGOT PASSWORD FLOW: ACCOUNT LOOKUP -> 6-DIGIT EMAIL OTP -> NEW PASSWORD
   // =========================================================================
   const openForgotPasswordModal = () => {
+    setFpForceResetMode(false);
     setFpError(null);
     setFpInfo(null);
     setFpStep('IDENTIFY');
@@ -3382,62 +3587,60 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       return;
     }
 
-    const rawId = fpIdentifier.trim();
-    const phoneDigits = normalizePhoneDigits(rawId);
-    const cnicDigits = normalizeCnicDigits(rawId);
-    const isEmailInput = rawId.includes('@');
+    const rawId = (isResend && fpMatchedAccount?.email ? fpMatchedAccount.email : fpIdentifier).trim();
+    const lowerId = rawId.toLowerCase();
+    const isEmailInput = lowerId.includes('@');
+    const strippedInput = isEmailInput ? lowerId : stripPhoneWhitespaceAndDashes(lowerId);
+    const allDigits = isEmailInput ? '' : normalizeCnicDigits(strippedInput);
+    const isStrictCnic =
+      !isEmailInput &&
+      !strippedInput.startsWith('+') &&
+      (allDigits.length === 13 || /^\d{5}-\d{7}-\d$/.test(rawId));
+    const phoneDigits = !isEmailInput && !isStrictCnic ? normalizePhoneDigits(strippedInput) : '';
+    const cnicDigits = !isEmailInput && isStrictCnic ? allDigits : '';
 
     if (!rawId || (!isEmailInput && phoneDigits.length < 10 && cnicDigits.length < 13)) {
       setFpError('Apna registered Email address ya Mobile Number (e.g. 0300-1234567) darj karein.');
       return;
     }
-    if (isEmailInput && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawId.toLowerCase())) {
+    if (isEmailInput && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(lowerId)) {
       setFpError('Sahih Email Address darj karein.');
       return;
     }
 
     setIsFpLoading(true);
     try {
-      const formattedPhone = formatPakPhone(rawId);
-      const formattedCnic = cnicDigits.length === 13 ? formatPakCnic(rawId) : rawId;
+      const formattedPhone = phoneDigits.length >= 10 ? formatPakPhone(strippedInput) : '';
+      const formattedCnic = cnicDigits.length === 13 ? formatPakCnic(cnicDigits) : rawId;
 
       const orFilters: string[] = [];
+      const fallbackEqFilters: string[] = [];
       if (isEmailInput) {
-        orFilters.push(`email.ilike.${encodeURIComponent(rawId.toLowerCase())}`);
-      }
-      if (formattedPhone && !isEmailInput) {
-        orFilters.push(`phone.eq.${encodeURIComponent(formattedPhone)}`);
-      }
-      if (rawId !== formattedPhone && !isEmailInput) {
-        orFilters.push(`phone.eq.${encodeURIComponent(rawId)}`);
-      }
-      if (phoneDigits.length >= 10) {
-        orFilters.push(`phone.eq.${encodeURIComponent(`0${phoneDigits}`)}`);
-        orFilters.push(`phone.eq.${encodeURIComponent(`+92${phoneDigits}`)}`);
-        orFilters.push(`phone.eq.${encodeURIComponent(phoneDigits)}`);
-        orFilters.push(`phone.eq.${encodeURIComponent(`0${phoneDigits.slice(0, 3)}-${phoneDigits.slice(3)}`)}`);
-      }
-      if (cnicDigits.length === 13) {
-        orFilters.push(`cnic.eq.${encodeURIComponent(formattedCnic)}`);
-        orFilters.push(`cnic.eq.${encodeURIComponent(cnicDigits)}`);
+        const emailClause = `email.ilike.${encodeURIComponent(lowerId)}`;
+        orFilters.push(emailClause);
+        fallbackEqFilters.push(emailClause);
+      } else if (isStrictCnic) {
+        const c1 = `cnic.eq.${encodeURIComponent(formattedCnic)}`;
+        const c2 = `cnic.eq.${encodeURIComponent(cnicDigits)}`;
+        orFilters.push(
+          c1,
+          c2,
+          `cnic.ilike.${encodeURIComponent(
+            `*${cnicDigits.slice(0, 5)}*${cnicDigits.slice(5, 12)}*${cnicDigits.slice(12)}`
+          )}`
+        );
+        fallbackEqFilters.push(c1, c2);
+      } else {
+        orFilters.push(...buildPakPhoneOrFilterClauses(strippedInput, true));
+        fallbackEqFilters.push(...buildPakPhoneOrFilterClauses(strippedInput, false));
       }
 
-      const orQuery = `or=(${Array.from(new Set(orFilters)).join(',')})&select=*&limit=5`;
-
-      const [usersRes, clientUsersRes] = await Promise.all([
-        callSupabaseProxy({
-          table: 'users',
-          method: 'GET',
-          query: orQuery,
-          timeoutMs: 8000,
-        }),
-        callSupabaseProxy({
-          table: 'client_users',
-          method: 'GET',
-          query: orQuery,
-          timeoutMs: 8000,
-        }),
-      ]);
+      const { usersRes, clientUsersRes } = await queryUsersAndClientUsersByOrFilter({
+        primaryClauses: orFilters,
+        fallbackEqClauses: fallbackEqFilters,
+        limit: 10,
+        timeoutMs: 8000,
+      });
 
       if (!usersRes.ok && !clientUsersRes.ok) {
         setFpError(
@@ -3449,19 +3652,27 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       const usersRows = Array.isArray(usersRes.data) ? usersRes.data : [];
       const clientUsersRows = Array.isArray(clientUsersRes.data) ? clientUsersRes.data : [];
 
+      const fpPhoneVariantSet =
+        !isEmailInput && !isStrictCnic
+          ? new Set(getPakPhoneVariants(strippedInput).map((v) => v.toLowerCase()))
+          : null;
+
       const matchesRec = (rec: any) => {
         if (!rec || typeof rec !== 'object') return false;
         const rEmail = String(rec.email || '').trim().toLowerCase();
         const rPhone = normalizePhoneDigits(rec.phone || '');
         const rCnic = normalizeCnicDigits(rec.cnic || '');
-        if (isEmailInput && rEmail && rEmail === rawId.toLowerCase()) return true;
+        if (isEmailInput && rEmail && rEmail === lowerId) return true;
         if (phoneDigits.length >= 10 && rPhone && rPhone === phoneDigits) return true;
         if (cnicDigits.length === 13 && rCnic && rCnic === cnicDigits) return true;
+        if (fpPhoneVariantSet && fpPhoneVariantSet.has(String(rec.phone || '').trim().toLowerCase())) {
+          return true;
+        }
         return false;
       };
 
-      const matchedUser = usersRows.find(matchesRec) || usersRows[0] || null;
-      const matchedClientUser = clientUsersRows.find(matchesRec) || clientUsersRows[0] || null;
+      const matchedUser = usersRows.find(matchesRec) || null;
+      const matchedClientUser = clientUsersRows.find(matchesRec) || null;
 
       if (!matchedUser && !matchedClientUser) {
         setFpError('Account not found — is Email ya Mobile Number par koi account registered nahi hai.');
@@ -3673,7 +3884,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             ? callSupabaseProxy({
                 table: 'users',
                 method: 'GET',
-                query: `${fpMatchedAccount.userFilter}&select=id,active_session_token&limit=1`,
+                query: `${fpMatchedAccount.userFilter}&select=id,active_session_token,otp_code,email_otp&limit=1`,
                 timeoutMs: 6000,
               }).catch(() => ({ ok: false, data: null }))
             : Promise.resolve({ ok: false, data: null }),
@@ -3681,7 +3892,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             ? callSupabaseProxy({
                 table: 'client_users',
                 method: 'GET',
-                query: `${fpMatchedAccount.clientUserFilter}&select=id,active_session_token&limit=1`,
+                query: `${fpMatchedAccount.clientUserFilter}&select=id,active_session_token,otp_code,email_otp&limit=1`,
                 timeoutMs: 6000,
               }).catch(() => ({ ok: false, data: null }))
             : Promise.resolve({ ok: false, data: null }),
@@ -3705,7 +3916,14 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
         const uRow = Array.isArray(uCheck.data) ? uCheck.data[0] : null;
         const cuRow = Array.isArray(cuCheck.data) ? cuCheck.data[0] : null;
-        if (checkResetToken(uRow?.active_session_token) || checkResetToken(cuRow?.active_session_token)) {
+        if (
+          checkResetToken(uRow?.active_session_token) ||
+          checkResetToken(cuRow?.active_session_token) ||
+          String(uRow?.otp_code || '').trim() === digitsOnly ||
+          String(uRow?.email_otp || '').trim() === digitsOnly ||
+          String(cuRow?.otp_code || '').trim() === digitsOnly ||
+          String(cuRow?.email_otp || '').trim() === digitsOnly
+        ) {
           fallbackMatched = true;
         }
 
@@ -3770,7 +3988,10 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         password_hash: newHash,
         password: fpNewPassword,
         plain_password: fpNewPassword,
-        active_session_token: '',
+        force_password_reset: false,
+        otp_verified: true,
+        email_verified: true,
+        ...(fpForceResetMode ? {} : { active_session_token: '' }),
       });
 
       const [uPatchRes, cuPatchRes] = await Promise.all([
@@ -3782,7 +4003,13 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
               payload: buildPatchPayload(),
               timeoutMs: 9000,
             })
-          : Promise.resolve({ ok: true, status: 200, error: undefined }),
+          : callSupabaseProxy({
+              table: 'users',
+              method: 'PATCH',
+              query: `email=ilike.${encodeURIComponent(fpMatchedAccount.email)}`,
+              payload: buildPatchPayload(),
+              timeoutMs: 7000,
+            }).catch(() => ({ ok: true, status: 200, error: undefined })),
         cuRec
           ? callSupabaseProxy({
               table: 'client_users',
@@ -3804,6 +4031,10 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
           phone: fpMatchedAccount.phone,
           passwordHash: newHash,
           plainPassword: fpNewPassword,
+          otpVerified: true,
+          emailVerified: true,
+          forcePasswordReset: false,
+          preserveActiveSessionToken: fpForceResetMode,
         }),
       ]);
 
@@ -3847,10 +4078,31 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       // Sign out temporary Supabase OTP auth session locally so Google OAuth listener never hijacks Login
       await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
 
-      setLoginIdentifier(fpMatchedAccount.email || fpMatchedAccount.phone);
-      setLoginPassword('');
+      const targetLoginId = fpMatchedAccount.email || fpMatchedAccount.phone || fpIdentifier.trim();
+      const wasForceReset = fpForceResetMode;
+      const savedPlainPwd = fpNewPassword;
+
+      setLoginIdentifier(targetLoginId);
+      setLoginPassword(wasForceReset ? savedPlainPwd : '');
       setShowForgotPasswordModal(false);
+      setFpForceResetMode(false);
       setErrorMsg(null);
+
+      if (wasForceReset) {
+        const autoLoginOk = await performUniversalLogin({
+          identifier: targetLoginId,
+          password: savedPlainPwd,
+          skipPasswordCheck: true,
+          afterForcePasswordReset: true,
+        });
+        if (!autoLoginOk) {
+          setInfoMsg(
+            'Naya Password kamyabi se save ho gaya hai! Ab apne Email/Phone aur naye Password se Login karein.'
+          );
+        }
+        return;
+      }
+
       setInfoMsg(
         'Naya Password kamyabi se save ho gaya hai! Ab apne Email/Phone aur naye Password se Login karein.'
       );
@@ -5741,10 +5993,14 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
                 </div>
                 <div className="min-w-0">
                   <h2 className="text-xs sm:text-sm font-black text-[#F5B738] truncate">
-                    Reset Account Password
+                    {fpForceResetMode ? 'Verify Email & Set New Password' : 'Reset Account Password'}
                   </h2>
                   <p className="text-[10px] text-slate-300 truncate">
-                    {fpStep === 'IDENTIFY'
+                    {fpForceResetMode
+                      ? fpStep === 'OTP'
+                        ? 'Step 1 of 2: 6-Digit Email OTP Verification'
+                        : 'Step 2 of 2: Set New Password & Login'
+                      : fpStep === 'IDENTIFY'
                       ? 'Step 1 of 3: Account Lookup (Email / Phone)'
                       : fpStep === 'OTP'
                       ? 'Step 2 of 3: 6-Digit Email OTP Verification'
@@ -5754,7 +6010,10 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setShowForgotPasswordModal(false)}
+                onClick={() => {
+                  setShowForgotPasswordModal(false);
+                  setFpForceResetMode(false);
+                }}
                 disabled={isFpLoading}
                 className="p-1.5 rounded-lg bg-[#14181F] border border-slate-700 text-slate-300 hover:text-white hover:border-[#F5B738]/60 cursor-pointer disabled:opacity-50"
                 aria-label="Close Forgot Password modal"
@@ -5895,7 +6154,12 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        setFpStep('IDENTIFY');
+                        if (fpForceResetMode) {
+                          setShowForgotPasswordModal(false);
+                          setFpForceResetMode(false);
+                        } else {
+                          setFpStep('IDENTIFY');
+                        }
                         setFpError(null);
                         setFpInfo(null);
                       }}
@@ -5903,7 +6167,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
                       className="boss-flat-btn px-3 py-2.5 rounded-xl bg-[#14181F] border border-slate-700 text-slate-300 hover:text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
                     >
                       <ArrowLeft className="w-3.5 h-3.5" />
-                      <span>Back</span>
+                      <span>{fpForceResetMode ? 'Cancel' : 'Back'}</span>
                     </button>
                     <button
                       type="submit"
@@ -6002,7 +6266,11 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
                     ) : (
                       <>
                         <CheckCircle2 className="w-4 h-4" />
-                        <span>Save New Password &amp; Return to Login</span>
+                        <span>
+                          {fpForceResetMode
+                            ? 'Save New Password & Login'
+                            : 'Save New Password & Return to Login'}
+                        </span>
                       </>
                     )}
                   </button>
