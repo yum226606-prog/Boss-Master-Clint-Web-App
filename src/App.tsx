@@ -1843,7 +1843,7 @@ export default function App() {
       }
 
       // Sirf tab session conflict logout karo jab cloud par koi *different* non-empty token kisi doosri device se set hua ho aur login ko 15s guzar chuke hon
-      if (evaluated.sessionConflict && !isRecentLogin) {
+      if (evaluated.sessionConflict && !evaluated.allowMultiAccount && !isRecentLogin) {
         await triggerSessionConflictLogout();
         return false;
       }
@@ -2309,7 +2309,7 @@ export default function App() {
       }
 
       // Sirf tab logout karo jab cloud par koi *different* non-empty active_session_token kisi doosri device se set hua ho
-      if (localToken && evalRes.sessionConflict && !isRecentLogin) {
+      if (localToken && evalRes.sessionConflict && !evalRes.allowMultiAccount && !isRecentLogin) {
         await triggerSessionConflictLogout();
         return false;
       }

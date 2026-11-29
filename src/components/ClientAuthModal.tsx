@@ -38,6 +38,8 @@ import {
   bindAccountSessionAcrossTables,
   BossUserRole,
   buildPakPhoneOrFilterClauses,
+  callSupabaseProxyWithRetry,
+  checkIsMultiAccountAllowed,
   clearBiometricBinding,
   ClientAuthSession,
   compressImageToDataUrl,
@@ -556,16 +558,30 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       .filter((d) => Boolean(d) && d.toLowerCase() !== 'null' && d.toLowerCase() !== 'undefined');
     const resetDevId = devCandidates.find((d) => d.startsWith('RESET_')) || '';
     const existingMatchedRows = [matchedUser, matchedClientUser, matchedSub, matchedUac].filter(Boolean);
+    const allowMultiAccount = isOwner || checkIsMultiAccountAllowed(existingMatchedRows);
     const isUnboundOrReset =
       Boolean(resetDevId) ||
       devCandidates.length === 0 ||
       existingMatchedRows.some(isRowDeviceResetOrEmpty);
     const cloudDevId = resetDevId || devCandidates[0] || '';
+
+    const enforceLock =
+      !isOwner &&
+      (masterCfg?.layoutConfig?.enforceDeviceHardwareLock !== undefined
+        ? Boolean(masterCfg.layoutConfig.enforceDeviceHardwareLock)
+        : true);
+
+    if (!isOwner && !isUnboundOrReset && enforceLock && !allowMultiAccount && cloudDevId && cloudDevId !== activeDeviceId) {
+      setErrorMsg('Yeh account kisi aur device par registered hai. Admin se Device Reset karwayein.');
+      setInfoMsg(null);
+      return false;
+    }
+
     const effectiveDeviceId = isOwner
       ? cloudDevId && !cloudDevId.startsWith('RESET_')
         ? cloudDevId
         : activeDeviceId
-      : isUnboundOrReset
+      : isUnboundOrReset || allowMultiAccount
       ? activeDeviceId
       : cloudDevId;
 
@@ -1989,19 +2005,21 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
       const [uRes, cuRes, subRes] = await Promise.all([
         reuseMatchedUser
-          ? callSupabaseProxy({
+          ? callSupabaseProxyWithRetry({
               table: 'users',
               method: 'PATCH',
               query: buildRowPatchFilter(reuseMatchedUser, `email=ilike.${encodeURIComponent(gEmail)}`),
               payload: newUserPayload,
               timeoutMs: 14000,
+              retries: 3,
             })
-          : callSupabaseProxy({
+          : callSupabaseProxyWithRetry({
               table: 'users',
               method: 'POST',
               upsert: true,
               payload: newUserPayload,
               timeoutMs: 14000,
+              retries: 3,
             }),
         reuseMatchedClientUser
           ? callSupabaseProxy({
@@ -3067,12 +3085,14 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
           timeoutMs: 8000,
         }),
       ]).catch(() => {});
-    } else if (!isDeviceResetOrUnbound && enforceLock && cloudDeviceId && cloudDeviceId !== activeDeviceId) {
-      setErrorMsg(
-        'Yeh account kisi aur device par registered hai. Admin se Device Reset karwayein.'
-      );
-      return false;
     } else {
+      const allowMultiAccount = isOwner || checkIsMultiAccountAllowed([matchedUser, matchedClientUser, matchedSub, matchedUac]);
+      if (!isOwner && !isDeviceResetOrUnbound && enforceLock && !allowMultiAccount && cloudDeviceId && cloudDeviceId !== activeDeviceId) {
+        setErrorMsg(
+          'Yeh account kisi aur device par registered hai. Admin se Device Reset karwayein.'
+        );
+        return false;
+      }
       const shouldRebindDevice = Boolean(isDeviceResetOrUnbound || !cloudDeviceId);
       const targetUserSyncDevId = shouldRebindDevice ? activeDeviceId : cloudDeviceId;
       const createUserPayload =
@@ -4703,19 +4723,21 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       // Strict Database Insert / Reactivation Patch
       const [uRes, cuRes, subRes] = await Promise.all([
         existingSameUser
-          ? callSupabaseProxy({
+          ? callSupabaseProxyWithRetry({
               table: 'users',
               method: 'PATCH',
               query: buildRowPatchFilter(existingSameUser, `email=ilike.${encodeURIComponent(cleanEmail)}`),
               payload: userPayload,
               timeoutMs: 14000,
+              retries: 3,
             })
-          : callSupabaseProxy({
+          : callSupabaseProxyWithRetry({
               table: 'users',
               method: 'POST',
               upsert: true,
               payload: userPayload,
               timeoutMs: 14000,
+              retries: 3,
             }),
         existingSameClient
           ? callSupabaseProxy({

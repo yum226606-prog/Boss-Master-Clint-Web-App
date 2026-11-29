@@ -1836,6 +1836,7 @@ export interface EvaluatedCloudAccess {
   forceResetLogout: boolean;
   forceLogoutReason: string;
   sessionConflict: boolean;
+  allowMultiAccount: boolean;
   accountRemovedByAdmin: boolean;
   isSelfDeleted: boolean;
   accountRemovedReason: string;
@@ -1844,6 +1845,23 @@ export interface EvaluatedCloudAccess {
   matchedClientUser: any | null;
   matchedSub: any | null;
   matchedUac: any | null;
+}
+
+export function checkIsMultiAccountAllowed(rows: any[]): boolean {
+  if (!Array.isArray(rows) || rows.length === 0) return false;
+  return rows.some((r) => {
+    if (!r || typeof r !== 'object') return false;
+    return (
+      r?.allow_multi_account === true ||
+      r?.allow_multiple_accounts === true ||
+      r?.allowMultiAccount === true ||
+      String(r?.allow_multi_account || '').toLowerCase() === 'true' ||
+      String(r?.allow_multiple_accounts || '').toLowerCase() === 'true' ||
+      r?.is_owner === true ||
+      r?.isOwner === true ||
+      String(r?.role || '').trim().toUpperCase() === 'OWNER'
+    );
+  });
 }
 
 export function sortRowsByLatestTimestamp(rows: any[]): any[] {
@@ -1999,6 +2017,26 @@ export function evaluateClientAccessState(params: {
     ? Math.abs(nowRef - Number(session.loggedInAt)) < 15000
     : false;
 
+  const earlyIsOwner = Boolean(
+    isOwnerIdentity({
+      email: targetEmail,
+      phone: targetPhoneDigits,
+      cnic: targetCnicDigits,
+      masterCfg,
+    }) ||
+      [matchedUser, matchedClientUser, matchedSub, matchedUac].some(
+        (r) =>
+          r?.is_owner === true ||
+          r?.isOwner === true ||
+          String(r?.role || '').trim().toUpperCase() === 'OWNER'
+      )
+  );
+
+  const allowMultiAccount = Boolean(
+    earlyIsOwner ||
+      checkIsMultiAccountAllowed([matchedUser, matchedClientUser, matchedSub, matchedUac])
+  );
+
   // Single-Device Active Session Check (active_session_token)
   // Ignore temporary password-reset tokens (RESET_OTP:...) and allow cross-table healing if either users or client_users matches localSessionToken
   const rawUserToken = String(matchedUser?.active_session_token || '').trim();
@@ -2012,7 +2050,8 @@ export function evaluateClientAccessState(params: {
   );
   const cloudSessionToken = validUserToken || validClientToken || '';
   const sessionConflict = Boolean(
-    session &&
+    !allowMultiAccount &&
+      session &&
       !isRecentLogin &&
       !primaryTokenMatches &&
       cloudSessionToken &&
@@ -2459,6 +2498,7 @@ export function evaluateClientAccessState(params: {
     forceResetLogout: isOwnerUser ? false : forceResetLogout,
     forceLogoutReason: isOwnerUser ? '' : forceLogoutReason,
     sessionConflict,
+    allowMultiAccount,
     accountRemovedByAdmin,
     isSelfDeleted,
     accountRemovedReason,
@@ -4486,6 +4526,38 @@ export async function bindAccountSessionAcrossTables(params: {
     clientUsersWriteOk: cuRes.ok,
     rlsError,
   };
+}
+
+export async function callSupabaseProxyWithRetry(params: {
+  table: string;
+  method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+  query?: string;
+  payload?: any;
+  upsert?: boolean;
+  returnRepresentation?: boolean;
+  timeoutMs?: number;
+  retries?: number;
+}): Promise<{ ok: boolean; status: number; data: any; error?: string }> {
+  const retries = params.retries ?? 3;
+  let lastRes: any = { ok: false, status: 0, data: null, error: 'Unknown error' };
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      const res = await callSupabaseProxy(params);
+      if (res.ok) return res;
+      lastRes = res;
+    } catch (err: any) {
+      lastRes = {
+        ok: false,
+        status: 0,
+        data: null,
+        error: err?.message || 'Network request failed',
+      };
+    }
+    if (attempt < retries) {
+      await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+    }
+  }
+  return lastRes;
 }
 
 
