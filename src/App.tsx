@@ -1820,6 +1820,14 @@ export default function App() {
         await performCleanSupabaseAndStorageSignOut(false);
         setAuthSession(null);
         setIsSubscriptionExpired(false);
+        setCloudAccessInfo({
+          status: 'TRIAL',
+          tier: 'CLIENT',
+          role: 'CLIENT',
+          expiresAt: null,
+          reason: '',
+          lastSyncedAt: null,
+        });
         setAuthNotice(
           evaluated.forceLogoutReason ||
             'Admin ne aapka Device Reset / Remote Logout kiya hai — dobara Login karein.'
@@ -2069,7 +2077,7 @@ export default function App() {
         phone: activeSess.phone,
         cnic: activeSess.cnic,
         select:
-          'id,device_id,email,phone,cnic,active_session_token,is_deleted,is_self_deleted,account_status,status',
+          'id,device_id,email,phone,cnic,active_session_token,is_deleted,is_self_deleted,is_blocked,account_status,status,force_logout_at,forced_logout_at',
         limit: 5,
       });
       if (!scopedTokenQuery) return true;
@@ -2122,6 +2130,35 @@ export default function App() {
             ? 'Aapka account delete ho chuka hai. Dobara access ke liye Signup karein.'
             : evalRes.accountRemovedReason ||
                 'Your account was removed by Admin. Please register again.'
+        );
+        return false;
+      }
+
+      if (evalRes.forceResetLogout && !isOwner && !isRecentLogin) {
+        syncedUserIdRef.current = '';
+        loginGracePeriodUntilRef.current = 0;
+        clearStaleLocalSessionCache({ clearBiometric: true });
+        clearLastActiveAtMs();
+        clearInitialSyncCompletedFlag();
+        try {
+          localStorage.removeItem(USER_LOCKED_TABS_KEY);
+        } catch {}
+        setUserLockedTabs({});
+        markUserOfflineInSupabase(clientDeviceId);
+        await performCleanSupabaseAndStorageSignOut(false);
+        setAuthSession(null);
+        setIsSubscriptionExpired(false);
+        setCloudAccessInfo({
+          status: 'TRIAL',
+          tier: 'CLIENT',
+          role: 'CLIENT',
+          expiresAt: null,
+          reason: '',
+          lastSyncedAt: null,
+        });
+        setAuthNotice(
+          evalRes.forceLogoutReason ||
+            'Admin ne aapka Device Reset / Remote Logout kiya hai — dobara Login karein.'
         );
         return false;
       }

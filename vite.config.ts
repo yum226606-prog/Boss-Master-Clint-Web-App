@@ -10,6 +10,7 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
+        selfDestroying: true,
         registerType: 'autoUpdate',
         manifestFilename: 'manifest.json',
         includeAssets: [
@@ -56,21 +57,9 @@ export default defineConfig(() => {
           cleanupOutdatedCaches: true,
           clientsClaim: true,
           skipWaiting: true,
-          navigateFallback: '/index.html',
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,woff2}'],
-          maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
-          runtimeCaching: [
-            {
-              urlPattern: ({ url }) =>
-                url.hostname.includes('supabase.co') ||
-                url.hostname.includes('ipify.org'),
-              handler: 'NetworkOnly',
-            },
-          ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
     ],

@@ -383,6 +383,7 @@ export function clearStaleLocalSessionCache(options?: { clearBiometric?: boolean
     localStorage.removeItem(LAST_ACTIVE_AT_KEY);
     localStorage.removeItem(MANUAL_LOGGED_OUT_KEY);
     localStorage.removeItem('boss_user_locked_tabs_v1');
+    localStorage.removeItem('boss_initial_cloud_sync_done_v1');
     localStorage.removeItem('boss_initial_cloud_sync_completed_v1');
     localStorage.removeItem('boss_pending_registration_draft_v1');
   } catch {

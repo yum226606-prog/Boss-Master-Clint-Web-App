@@ -2,6 +2,78 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <script>
+      (function () {
+        try {
+          var HEAL_FLAG = 'boss_sw_cache_healed_v1';
+          var hasSW = typeof navigator !== 'undefined' && 'serviceWorker' in navigator;
+          var hasCaches = typeof window !== 'undefined' && 'caches' in window;
+          if (!hasSW && !hasCaches) return;
+
+          var cleanupTasks = [];
+          var foundStale = false;
+
+          if (hasSW && typeof navigator.serviceWorker.getRegistrations === 'function') {
+            cleanupTasks.push(
+              navigator.serviceWorker
+                .getRegistrations()
+                .then(function (regs) {
+                  if (regs && regs.length > 0) {
+                    foundStale = true;
+                    return Promise.all(
+                      regs.map(function (reg) {
+                        return reg.unregister().catch(function () {
+                          return false;
+                        });
+                      })
+                    );
+                  }
+                })
+                .catch(function () {})
+            );
+          }
+
+          if (hasCaches && typeof window.caches.keys === 'function') {
+            cleanupTasks.push(
+              window.caches
+                .keys()
+                .then(function (keys) {
+                  if (keys && keys.length > 0) {
+                    foundStale = true;
+                    return Promise.all(
+                      keys.map(function (k) {
+                        return window.caches.delete(k).catch(function () {
+                          return false;
+                        });
+                      })
+                    );
+                  }
+                })
+                .catch(function () {})
+            );
+          }
+
+          if (cleanupTasks.length > 0) {
+            Promise.all(cleanupTasks)
+              .then(function () {
+                if (foundStale) {
+                  try {
+                    if (!sessionStorage.getItem(HEAL_FLAG)) {
+                      sessionStorage.setItem(HEAL_FLAG, '1');
+                      window.location.reload();
+                    }
+                  } catch (e) {}
+                } else {
+                  try {
+                    sessionStorage.removeItem(HEAL_FLAG);
+                  } catch (e) {}
+                }
+              })
+              .catch(function () {});
+          }
+        } catch (e) {}
+      })();
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes" />
     <title>Boss Aluminium & Glass — Master Admin & Calculator Studio</title>
     <meta name="description" content="Enterprise Web & Desktop Admin Panel for Boss Aluminium & Glass with Drag-and-Drop Window/Door Builder, Dynamic Formula Engine, Industrial AI Rate List Scanner, Auto Bank Payment Verification, Supabase Cloud Sync, and Full 9-Screen Cutting & Quotation Calculator." />
