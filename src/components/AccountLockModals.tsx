@@ -331,6 +331,9 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
     }
     const pkg = selectedPkg || visiblePackages[0];
     const pkgAmount = Number(pkg?.priceRs ?? pkg?.price ?? amountInput ?? 3000);
+    const pkgDurationMonths = Number(pkg?.durationMonths ?? 1);
+    const pkgDurationDays =
+      pkgDurationMonths >= 12 ? 365 : pkgDurationMonths >= 6 ? 180 : pkgDurationMonths >= 3 ? 90 : 30;
 
     setIsSubmitting(true);
     setOrderNotice(null);
@@ -344,6 +347,8 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
         packageName: pkg?.name || 'Monthly Pro Plan',
         subscriptionTier: pkg?.planCode || 'MONTHLY',
         amount: pkgAmount,
+        amountRs: pkgAmount,
+        durationDays: pkgDurationDays,
         paymentMethod: selectedBank,
         lastPaymentTid: cleanTid,
         receiptUrl,

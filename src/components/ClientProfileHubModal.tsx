@@ -383,6 +383,9 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
     const pkg = selectedPkg || visiblePackages[0] || packages[0];
     if (!pkg) return;
     const amountVal = Number(pkg.priceRs ?? pkg.price ?? amountInput ?? 3000);
+    const pkgDurationMonths = Number(pkg.durationMonths ?? 1);
+    const pkgDurationDays =
+      pkgDurationMonths >= 12 ? 365 : pkgDurationMonths >= 6 ? 180 : pkgDurationMonths >= 3 ? 90 : 30;
     setIsSubmittingOrder(true);
     try {
       const res = await upsertClientSubscriptionOrder({
@@ -394,6 +397,8 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
         packageName: pkg.name,
         subscriptionTier: pkg.planCode || 'MONTHLY',
         amount: amountVal,
+        amountRs: amountVal,
+        durationDays: pkgDurationDays,
         paymentMethod: bankName,
         lastPaymentTid: cleanTid,
         receiptUrl,

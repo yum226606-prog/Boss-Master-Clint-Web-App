@@ -1504,16 +1504,15 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
       totalPages: number,
       docTitle: string
     ) => {
-      // Base dark sheet fill
-      ctx.fillStyle = '#0D1118';
+      // Base bright white sheet fill
+      ctx.fillStyle = '#FFFFFF';
       ctx.fillRect(0, 0, width, a4PageHeight);
 
       // Subtle centered non-stretched background watermark strictly inside content body (never overlapping header)
       if (bgImg) {
         ctx.save();
         const rawOpacityPct = layoutConfig.watermarkOpacity ?? 7;
-        const subtleAlpha =
-          rawOpacityPct > 15 ? 0.07 : Math.min(0.12, Math.max(0.03, rawOpacityPct / 100));
+        const subtleAlpha = Math.max(0, Math.min(1, rawOpacityPct / 100));
         ctx.globalAlpha = subtleAlpha;
         const bodyTop = headerBottomY + 12;
         const bodyBottom = footerTopY - 12;
@@ -6644,10 +6643,10 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
               }
 
               const totalDomPages = domPages.length;
-              const subtleWatermarkOpacity =
-                (layoutConfig.watermarkOpacity ?? 7) > 15
-                  ? 0.07
-                  : Math.min(0.12, Math.max(0.03, (layoutConfig.watermarkOpacity ?? 7) / 100));
+              const subtleWatermarkOpacity = Math.max(
+                0,
+                Math.min(1, (layoutConfig.watermarkOpacity ?? 7) / 100)
+              );
 
               return (
                 <div className="flex flex-col items-center gap-4 mx-auto">
@@ -6662,7 +6661,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                     >
                       <div
                         id={pageIdx === 0 ? 'boss-official-a4-quotation-sheet' : undefined}
-                        className="relative overflow-hidden rounded-2xl bg-[#0D1118] border-2 border-[#F5B738] flex flex-col justify-between"
+                        className="relative overflow-hidden rounded-2xl bg-[#FFFFFF] text-slate-900 border-2 border-[#F5B738] flex flex-col justify-between"
                         style={{
                           width: '794px',
                           height: '1123px',

@@ -3370,8 +3370,23 @@ export default function App() {
           'postgres_changes',
           { event: '*', schema: 'public', table: 'users' },
           (payload) => {
-            if (matchesCurrentUserPayload(payload) && hasMeaningfulUserChange(payload)) {
-              triggerDebouncedSync(600);
+            if (matchesCurrentUserPayload(payload)) {
+              const eventType = String(payload?.eventType || '').toUpperCase();
+              const newRow: any = payload?.new || {};
+              if (
+                eventType === 'DELETE' ||
+                newRow?.is_deleted === true ||
+                String(newRow?.is_deleted || '').toLowerCase() === 'true' ||
+                String(newRow?.account_status || '').toUpperCase() === 'DELETED' ||
+                newRow?.is_blocked === true ||
+                String(newRow?.is_blocked || '').toLowerCase() === 'true'
+              ) {
+                handleAccountDeletedLogout();
+                return;
+              }
+              if (hasMeaningfulUserChange(payload)) {
+                triggerDebouncedSync(600);
+              }
             }
           }
         )

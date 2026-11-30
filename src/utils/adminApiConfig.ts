@@ -3956,6 +3956,8 @@ export async function upsertClientSubscriptionOrder(params: {
   packageName: string;
   subscriptionTier: string;
   amount: number;
+  amountRs?: number;
+  durationDays?: number;
   paymentMethod: string;
   lastPaymentTid: string;
   receiptUrl?: string;
@@ -3965,6 +3967,22 @@ export async function upsertClientSubscriptionOrder(params: {
   const nowIso = new Date(now).toISOString();
   const cleanDev = String(params.deviceId || '').trim();
   const cleanPhone = String(params.phone || '').trim();
+
+  const resolvedAmount = Number(params.amountRs ?? params.amount ?? 3000);
+  const resolvedDurationDays = Number(
+    params.durationDays ||
+      (params.subscriptionTier === 'YEARLY' ||
+      params.subscriptionTier === 'ANNUAL' ||
+      params.subscriptionTier === '1Y'
+        ? 365
+        : params.subscriptionTier === 'SEMI_ANNUAL' ||
+          params.subscriptionTier === 'HALF_YEARLY' ||
+          params.subscriptionTier === '6M'
+        ? 180
+        : params.subscriptionTier === 'QUARTERLY' || params.subscriptionTier === '3M'
+        ? 90
+        : 30)
+  );
 
   const lookupFilters: string[] = [];
   if (cleanDev) {
@@ -4017,7 +4035,9 @@ export async function upsertClientSubscriptionOrder(params: {
     cnic: params.cnic || '',
     package_name: params.packageName,
     subscription_tier: params.subscriptionTier || 'MONTHLY',
-    amount: params.amount,
+    amount: resolvedAmount,
+    amount_rs: resolvedAmount,
+    duration_days: resolvedDurationDays,
     payment_method: params.paymentMethod,
     last_payment_tid: params.lastPaymentTid,
     ...(resolvedReceiptUrl ? { receipt_url: resolvedReceiptUrl } : {}),
@@ -4039,7 +4059,9 @@ export async function upsertClientSubscriptionOrder(params: {
     cnic: params.cnic || '',
     package_name: params.packageName,
     subscription_tier: params.subscriptionTier || 'MONTHLY',
-    amount: params.amount,
+    amount: resolvedAmount,
+    amount_rs: resolvedAmount,
+    duration_days: resolvedDurationDays,
     payment_method: params.paymentMethod,
     tid: params.lastPaymentTid,
     last_payment_tid: params.lastPaymentTid,
