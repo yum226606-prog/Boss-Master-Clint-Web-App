@@ -160,7 +160,7 @@ export const buildPdfFromJpegPages = (pages: PdfPageImage[]): Blob => {
 /**
  * Slices a rendered HTMLCanvasElement cleanly into A4 page segments and produces a real %PDF-1.4 Blob.
  */
-export const canvasToPdfBlob = (sourceCanvas: HTMLCanvasElement, bgFill = '#0D1118'): Blob => {
+export const canvasToPdfBlob = (sourceCanvas: HTMLCanvasElement, bgFill = '#0B132B'): Blob => {
   const pageWidthPx = sourceCanvas.width;
   const maxPageHeightPx = Math.max(900, Math.floor(pageWidthPx * (841.89 / 595.28)));
   const totalHeight = sourceCanvas.height;

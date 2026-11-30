@@ -453,6 +453,7 @@ export interface ClientAppLayoutControlConfig {
   topHeaderOffset?: number;
   backgroundDarkness?: number;
   watermarkOpacity?: number;
+  letterheadBrightness?: number;
   innerFrameMargin?: number;
   keepFullLetterheadProportions?: boolean;
   sheetFitPreset?: 'BEST_FIT' | 'DIGITAL';

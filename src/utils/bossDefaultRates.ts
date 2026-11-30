@@ -1271,6 +1271,7 @@ export function getDefaultLayoutControlConfig(): ClientAppLayoutControlConfig {
     topHeaderOffset: 16,
     backgroundDarkness: 18,
     watermarkOpacity: 7,
+    letterheadBrightness: 1.15,
     innerFrameMargin: 16,
     keepFullLetterheadProportions: true,
     sheetFitPreset: 'BEST_FIT',

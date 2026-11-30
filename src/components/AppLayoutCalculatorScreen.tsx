@@ -1504,28 +1504,20 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
       totalPages: number,
       docTitle: string
     ) => {
-      // Base bright white sheet fill
-      ctx.fillStyle = '#FFFFFF';
+      // Base deep royal navy letterhead background fill
+      ctx.fillStyle = '#0B132B';
       ctx.fillRect(0, 0, width, a4PageHeight);
 
-      // Subtle centered non-stretched background watermark strictly inside content body (never overlapping header)
+      // Full luxury royal letterhead frame with brightness filter and opacity
       if (bgImg) {
         ctx.save();
-        const rawOpacityPct = layoutConfig.watermarkOpacity ?? 7;
-        const subtleAlpha = Math.max(0, Math.min(1, rawOpacityPct / 100));
-        ctx.globalAlpha = subtleAlpha;
-        const bodyTop = headerBottomY + 12;
-        const bodyBottom = footerTopY - 12;
-        const bodyW = width - 120;
-        const bodyH = bodyBottom - bodyTop;
-        const iw = bgImg.naturalWidth || bgImg.width || bodyW;
-        const ih = bgImg.naturalHeight || bgImg.height || bodyH;
-        const scale = Math.min(bodyW / iw, bodyH / ih);
-        const dw = iw * scale;
-        const dh = ih * scale;
-        const dx = (width - dw) / 2;
-        const dy = bodyTop + (bodyH - dh) / 2;
-        ctx.drawImage(bgImg, dx, dy, dw, dh);
+        const rawBrightness = layoutConfig.letterheadBrightness ?? 1.15;
+        const rawOpacity = Math.max(0, Math.min(1, layoutConfig.letterheadOpacity ?? 1));
+        ctx.globalAlpha = rawOpacity;
+        try {
+          ctx.filter = `brightness(${Math.round(rawBrightness * 100)}%)`;
+        } catch {}
+        ctx.drawImage(bgImg, 0, 0, width, a4PageHeight);
         ctx.restore();
       }
 
@@ -2314,7 +2306,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
 
-    ctx.fillStyle = '#0D1118';
+    ctx.fillStyle = '#0B132B';
     ctx.fillRect(0, 0, width, height);
 
     if (layoutConfig.showLetterheadBackground && safeLetterheadBgUrl) {
@@ -2324,19 +2316,13 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
       }
       if (bgImg) {
         ctx.save();
-        const rawOpacityPct = layoutConfig.watermarkOpacity ?? 7;
-        ctx.globalAlpha =
-          rawOpacityPct > 15 ? 0.07 : Math.min(0.12, Math.max(0.03, rawOpacityPct / 100));
-        const bodyTop = 154;
-        const bodyBottom = height - 88;
-        const bodyW = width - 120;
-        const bodyH = bodyBottom - bodyTop;
-        const iw = bgImg.naturalWidth || bgImg.width || bodyW;
-        const ih = bgImg.naturalHeight || bgImg.height || bodyH;
-        const scale = Math.min(bodyW / iw, bodyH / ih);
-        const dw = iw * scale;
-        const dh = ih * scale;
-        ctx.drawImage(bgImg, (width - dw) / 2, bodyTop + (bodyH - dh) / 2, dw, dh);
+        const rawBrightness = layoutConfig.letterheadBrightness ?? 1.15;
+        const rawOpacity = Math.max(0, Math.min(1, layoutConfig.letterheadOpacity ?? 1));
+        ctx.globalAlpha = rawOpacity;
+        try {
+          ctx.filter = `brightness(${Math.round(rawBrightness * 100)}%)`;
+        } catch {}
+        ctx.drawImage(bgImg, 0, 0, width, height);
         ctx.restore();
       }
     }
@@ -6413,6 +6399,32 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                   />
                 </div>
 
+                {/* 3.5 Letterhead Brightness */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-slate-300 font-medium">
+                      Letterhead Brightness:
+                    </span>
+                    <span className="text-[#F5B738] font-mono font-bold">
+                      {Math.round((layoutConfig.letterheadBrightness ?? 1.15) * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={50}
+                    max={200}
+                    step={5}
+                    value={Math.round((layoutConfig.letterheadBrightness ?? 1.15) * 100)}
+                    onChange={(e) =>
+                      onUpdateLayoutConfig?.({
+                        ...layoutConfig,
+                        letterheadBrightness: (parseInt(e.target.value, 10) || 115) / 100,
+                      })
+                    }
+                    className="w-full accent-[#F5B738] bg-slate-800 h-2 rounded-lg cursor-pointer"
+                  />
+                </div>
+
                 {/* 4. Inner Frame Margin */}
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-xs">
@@ -6661,7 +6673,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                     >
                       <div
                         id={pageIdx === 0 ? 'boss-official-a4-quotation-sheet' : undefined}
-                        className="relative overflow-hidden rounded-2xl bg-[#FFFFFF] text-slate-900 border-2 border-[#F5B738] flex flex-col justify-between"
+                        className="relative overflow-hidden rounded-2xl border-2 border-[#F5B738] flex flex-col justify-between text-white"
                         style={{
                           width: '794px',
                           height: '1123px',
@@ -6669,13 +6681,17 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                           transformOrigin: 'top left',
                           aspectRatio: '210 / 297',
                           padding: 0,
+                          backgroundColor: '#0B132B',
                         }}
                       >
-                        {/* Subtle centered non-stretched watermark strictly inside content body (never overlapping header) */}
+                        {/* Full-Bleed Luxury Letterhead Frame with Brightness & Opacity */}
                         {layoutConfig.showLetterheadBackground && safeLetterheadBgUrl && (
                           <div
-                            className="pointer-events-none select-none absolute inset-x-6 z-0 flex items-center justify-center"
-                            style={{ top: '126px', bottom: '56px' }}
+                            className="pointer-events-none select-none absolute inset-0 z-0 overflow-hidden"
+                            style={{
+                              filter: `brightness(${layoutConfig.letterheadBrightness ?? 1.15})`,
+                              opacity: layoutConfig.letterheadOpacity ?? 1,
+                            }}
                           >
                             <img
                               src={safeLetterheadBgUrl}
@@ -6689,9 +6705,8 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                                   setBundledLetterheadImgFailed(true);
                                 }
                               }}
-                              alt="Official Letterhead Watermark"
-                              style={{ opacity: subtleWatermarkOpacity }}
-                              className="max-w-full max-h-full w-auto h-auto object-contain"
+                              alt="Official Letterhead Frame"
+                              className="w-full h-full object-fill pointer-events-none"
                             />
                           </div>
                         )}

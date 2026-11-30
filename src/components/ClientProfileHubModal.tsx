@@ -1906,6 +1906,27 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
                       </button>
                     )}
                   </div>
+                  <div className="flex items-center gap-2 text-[10px] text-slate-400">
+                    <span>Brightness</span>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={2.0}
+                      step={0.05}
+                      value={layoutConfig.letterheadBrightness ?? 1.15}
+                      onChange={(e) => {
+                        const val = parseFloat(e.target.value) || 1.15;
+                        onUpdateLayoutConfig({
+                          ...layoutConfig,
+                          letterheadBrightness: val,
+                        });
+                      }}
+                      className="accent-[#F5B738] flex-1"
+                    />
+                    <span className="font-mono text-amber-300 font-bold w-9 text-right">
+                      {Math.round((layoutConfig.letterheadBrightness ?? 1.15) * 100)}%
+                    </span>
+                  </div>
                 </div>
 
                 {/* Shop Photo (Cloud Synced) */}
