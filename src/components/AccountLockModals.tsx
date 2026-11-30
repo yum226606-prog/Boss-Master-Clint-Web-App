@@ -378,8 +378,8 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
     <div className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-4 overflow-y-auto overflow-x-hidden">
       <div className="w-full max-w-3xl rounded-2xl bg-slate-900 border-2 border-[#F5B738] shadow-[0_25px_70px_-15px_rgba(0,0,0,0.95)] p-4 sm:p-5 space-y-4 my-3">
         {/* Header */}
-        <div className="flex items-center justify-between gap-2 border-b border-slate-700/80 pb-3 flex-wrap">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-start sm:items-center justify-between gap-2.5 border-b border-slate-700/80 pb-3 flex-wrap">
+          <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
             <div className="w-10 h-10 rounded-full bg-gradient-to-br from-amber-500 to-yellow-600 border-2 border-white/25 shadow-lg p-0.5 flex items-center justify-center shrink-0 overflow-hidden">
               <img
                 src={safeLogoSrc}
@@ -388,21 +388,21 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
                 className="w-full h-full object-contain rounded-full"
               />
             </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />
-                <h2 className="text-sm sm:text-base font-black text-[#F5B738] truncate">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-start gap-1.5">
+                <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <h2 className="text-sm sm:text-base font-black text-[#F5B738] leading-snug break-words">
                   Trial / Subscription Expired — Plan Activate Karein
                 </h2>
               </div>
-              <p className="text-[11px] text-slate-300 truncate">
+              <p className="text-[11px] sm:text-xs text-slate-200 leading-snug break-words mt-0.5">
                 {authSession.name} ({authSession.phone || authSession.email})
                 {expiresAt ? ` · Expired: ${new Date(expiresAt).toLocaleDateString('en-GB')}` : ''}
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={onRefreshCloudStatus}
@@ -447,27 +447,35 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
               </div>
             )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {visiblePackages.map((pkg, idx) => {
               const PKG_THEMES = [
                 {
                   gradient: 'from-amber-500 to-yellow-600',
-                  borderSelected: 'border-amber-400 ring-2 ring-amber-400/50',
+                  cardTint: 'bg-gradient-to-br from-amber-500/15 via-slate-800/95 to-slate-900',
+                  borderDefault: 'border-amber-500/45 hover:border-amber-400/80',
+                  borderSelected: 'border-amber-400 ring-2 ring-amber-400/60',
                   Icon: Crown,
                 },
                 {
                   gradient: 'from-emerald-500 to-teal-600',
-                  borderSelected: 'border-emerald-400 ring-2 ring-emerald-400/50',
+                  cardTint: 'bg-gradient-to-br from-emerald-500/15 via-slate-800/95 to-slate-900',
+                  borderDefault: 'border-emerald-500/45 hover:border-emerald-400/80',
+                  borderSelected: 'border-emerald-400 ring-2 ring-emerald-400/60',
                   Icon: ShieldCheck,
                 },
                 {
                   gradient: 'from-blue-600 to-indigo-700',
-                  borderSelected: 'border-blue-400 ring-2 ring-blue-400/50',
+                  cardTint: 'bg-gradient-to-br from-blue-600/15 via-slate-800/95 to-slate-900',
+                  borderDefault: 'border-blue-500/45 hover:border-blue-400/80',
+                  borderSelected: 'border-blue-400 ring-2 ring-blue-400/60',
                   Icon: Zap,
                 },
                 {
                   gradient: 'from-purple-600 to-pink-600',
-                  borderSelected: 'border-purple-400 ring-2 ring-purple-400/50',
+                  cardTint: 'bg-gradient-to-br from-purple-600/15 via-slate-800/95 to-slate-900',
+                  borderDefault: 'border-purple-500/45 hover:border-purple-400/80',
+                  borderSelected: 'border-purple-400 ring-2 ring-purple-400/60',
                   Icon: Sparkles,
                 },
               ];
@@ -491,22 +499,22 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
                     setSelectedPkg(pkg);
                     setAmountInput(String(price));
                   }}
-                  className={`text-left p-3.5 rounded-2xl border-2 transition-all cursor-pointer space-y-2 shadow-lg ${
-                    selected
-                      ? `bg-slate-800 ${theme.borderSelected}`
-                      : 'bg-slate-800/95 border-slate-700 hover:border-slate-500'
+                  className={`text-left p-3.5 rounded-2xl bg-slate-800/95 ${theme.cardTint} border-2 transition-all cursor-pointer space-y-2 shadow-lg ${
+                    selected ? theme.borderSelected : theme.borderDefault
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2.5 min-w-0 flex-1">
                       <div
-                        className={`w-10 h-10 rounded-full bg-gradient-to-br ${theme.gradient} text-white flex items-center justify-center shrink-0 shadow-md ring-2 ring-white/20`}
+                        className={`w-10 h-10 rounded-full bg-gradient-to-br ${theme.gradient} text-white flex items-center justify-center shrink-0 shadow-md ring-2 ring-white/25`}
                       >
                         <PkgIcon className="w-5 h-5 text-white" />
                       </div>
-                      <div className="min-w-0">
-                        <div className="text-xs font-black text-white truncate">{pkg.name}</div>
-                        <div className="text-[10px] text-slate-300 font-medium">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs sm:text-sm font-black text-white leading-tight break-words">
+                          {pkg.name}
+                        </div>
+                        <div className="text-[10.5px] text-slate-300 font-medium mt-0.5">
                           {pkg.durationLabel || `${pkg.durationMonths} Month(s)`}
                         </div>
                       </div>

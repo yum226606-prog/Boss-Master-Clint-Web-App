@@ -46,16 +46,19 @@ import {
   BiometricBinding,
   clearBiometricBinding,
   ClientAuthSession,
+  computeRemainingSubscriptionDays,
   deleteClientAccountInSupabase,
   enrollBiometricPasskey,
   enrollSecurityPinBinding,
   hashPasswordSha256,
+  hasUserPasswordSet,
   isOwnerIdentity,
   isValidImageSrc,
   loadActiveSessionToken,
   loadBiometricBinding,
   loadCachedMasterEngineConfig,
   sanitizeImageUrl,
+  saveAuthSession,
   saveBiometricBinding,
   sendSupabaseEmailOtp,
   syncEmailOtpVerifiedStatus,
@@ -76,6 +79,7 @@ interface ClientProfileHubModalProps {
   initialTab: ProfileHubTab;
   onClose: () => void;
   authSession: ClientAuthSession | null;
+  onUpdateAuthSession?: (session: ClientAuthSession) => void;
   clientDeviceId: string;
   cloudAccessInfo?: {
     status: 'ACTIVE' | 'TRIAL' | 'BLOCKED' | 'FREE';
@@ -171,6 +175,7 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
   initialTab,
   onClose,
   authSession,
+  onUpdateAuthSession,
   clientDeviceId,
   cloudAccessInfo,
   isSyncingCloud = false,
@@ -513,10 +518,78 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
   const [showPwPlain, setShowPwPlain] = useState(false);
   const [isSavingPassword, setIsSavingPassword] = useState(false);
   const [pwNotice, setPwNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [cloudHasPassword, setCloudHasPassword] = useState(false);
+  const [cloudPasswordChecked, setCloudPasswordChecked] = useState(false);
+
+  const localHasPassword = hasUserPasswordSet(authSession);
+  const hasExistingPassword = cloudPasswordChecked
+    ? cloudHasPassword || localHasPassword
+    : localHasPassword;
 
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deleteConfirmWord, setDeleteConfirmWord] = useState('');
   const [isDeletingAccount, setIsDeletingAccount] = useState(false);
+
+  useEffect(() => {
+    if (activeTab !== 'SECURITY') return;
+    let mounted = true;
+    const email = String(authSession?.email || '').trim().toLowerCase();
+    const filter =
+      clientDeviceId && !clientDeviceId.startsWith('RESET_')
+        ? `device_id=eq.${encodeURIComponent(clientDeviceId)}`
+        : email
+        ? `email=ilike.${encodeURIComponent(email)}`
+        : '';
+    if (!filter) {
+      setCloudPasswordChecked(true);
+      return;
+    }
+
+    const fetchRowPw = async () => {
+      let res = await callSupabaseProxy({
+        table: 'users',
+        method: 'GET',
+        query: `${filter}&select=password_hash,plain_password,password&limit=1`,
+        timeoutMs: 6000,
+      });
+      if (!res.ok && res.status === 400) {
+        res = await callSupabaseProxy({
+          table: 'users',
+          method: 'GET',
+          query: `${filter}&select=password_hash&limit=1`,
+          timeoutMs: 6000,
+        });
+      }
+      return Array.isArray(res.data) ? res.data[0] : null;
+    };
+
+    fetchRowPw()
+      .then((uRow) => {
+        if (!mounted) return;
+        const found = hasUserPasswordSet(uRow);
+        setCloudHasPassword(found);
+        setCloudPasswordChecked(true);
+        if (found && authSession && !localHasPassword) {
+          const pwHash = String(uRow?.password_hash || '').trim();
+          const pwPlain = String(uRow?.plain_password || uRow?.password || '').trim();
+          const syncedSess: ClientAuthSession = {
+            ...authSession,
+            hasPassword: true,
+            ...(pwHash ? { password_hash: pwHash } : {}),
+            ...(pwPlain ? { password: pwPlain, plain_password: pwPlain } : {}),
+          };
+          saveAuthSession(syncedSess);
+          onUpdateAuthSession?.(syncedSess);
+        }
+      })
+      .catch(() => {
+        if (mounted) setCloudPasswordChecked(true);
+      });
+
+    return () => {
+      mounted = false;
+    };
+  }, [activeTab, clientDeviceId, authSession?.email]);
 
   useEffect(() => {
     if (pwOtpCooldown <= 0) return;
@@ -568,22 +641,13 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
       saveBiometricBinding(nextBinding);
       setBiometricBinding(nextBinding);
       const devFilter = `device_id=eq.${encodeURIComponent(clientDeviceId)}`;
-      await Promise.allSettled([
-        callSupabaseProxy({
-          table: 'users',
-          method: 'PATCH',
-          query: devFilter,
-          payload: { fingerprint_enabled: true },
-          timeoutMs: 6000,
-        }),
-        callSupabaseProxy({
-          table: 'client_users',
-          method: 'PATCH',
-          query: devFilter,
-          payload: { fingerprint_enabled: true },
-          timeoutMs: 6000,
-        }),
-      ]);
+      await callSupabaseProxy({
+        table: 'users',
+        method: 'PATCH',
+        query: devFilter,
+        payload: { fingerprint_enabled: true },
+        timeoutMs: 6000,
+      }).catch(() => null);
       showToast('✅ Hardware Biometric Fingerprint Login enable ho gaya!');
     } finally {
       setIsUpdatingBio(false);
@@ -624,22 +688,13 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
       setPinInput('');
       setPinConfirmInput('');
       const devFilter = `device_id=eq.${encodeURIComponent(clientDeviceId)}`;
-      await Promise.allSettled([
-        callSupabaseProxy({
-          table: 'users',
-          method: 'PATCH',
-          query: devFilter,
-          payload: { fingerprint_enabled: true },
-          timeoutMs: 6000,
-        }),
-        callSupabaseProxy({
-          table: 'client_users',
-          method: 'PATCH',
-          query: devFilter,
-          payload: { fingerprint_enabled: true },
-          timeoutMs: 6000,
-        }),
-      ]);
+      await callSupabaseProxy({
+        table: 'users',
+        method: 'PATCH',
+        query: devFilter,
+        payload: { fingerprint_enabled: true },
+        timeoutMs: 6000,
+      }).catch(() => null);
       showToast('✅ 4-Digit Security PIN Lock enable ho gaya!');
     } finally {
       setIsUpdatingBio(false);
@@ -652,22 +707,13 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
       clearBiometricBinding();
       setBiometricBinding(null);
       const devFilter = `device_id=eq.${encodeURIComponent(clientDeviceId)}`;
-      await Promise.allSettled([
-        callSupabaseProxy({
-          table: 'users',
-          method: 'PATCH',
-          query: devFilter,
-          payload: { fingerprint_enabled: false },
-          timeoutMs: 6000,
-        }),
-        callSupabaseProxy({
-          table: 'client_users',
-          method: 'PATCH',
-          query: devFilter,
-          payload: { fingerprint_enabled: false },
-          timeoutMs: 6000,
-        }),
-      ]);
+      await callSupabaseProxy({
+        table: 'users',
+        method: 'PATCH',
+        query: devFilter,
+        payload: { fingerprint_enabled: false },
+        timeoutMs: 6000,
+      }).catch(() => null);
       showToast('Biometric Fingerprint Lock disable kar diya gaya hai.');
     } finally {
       setIsUpdatingBio(false);
@@ -751,96 +797,88 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
     }
 
     const email = String(authSession?.email || '').trim().toLowerCase();
+    const isCreatingFirstPassword = !hasExistingPassword;
     setIsSavingPassword(true);
     try {
-      if (pwMode === 'CURRENT_PW') {
-        if (!currentPasswordInput.trim()) {
-          setPwNotice({ type: 'err', text: 'Pehle apna mojooda (Current) Password darj karein.' });
-          return;
-        }
-        const checkQuery =
-          clientDeviceId && !clientDeviceId.startsWith('RESET_')
-            ? `device_id=eq.${encodeURIComponent(clientDeviceId)}&select=password_hash&limit=1`
-            : `email=ilike.${encodeURIComponent(email)}&select=password_hash&limit=1`;
-        const [uRes, cuRes] = await Promise.all([
-          callSupabaseProxy({ table: 'users', method: 'GET', query: checkQuery, timeoutMs: 7000 }),
-          callSupabaseProxy({ table: 'client_users', method: 'GET', query: checkQuery, timeoutMs: 7000 }),
-        ]);
-        const uRow = Array.isArray(uRes.data) ? uRes.data[0] : null;
-        const cuRow = Array.isArray(cuRes.data) ? cuRes.data[0] : null;
-        const storedHash = String(uRow?.password_hash || cuRow?.password_hash || '').trim();
-        if (storedHash) {
-          const enteredHash = await hashPasswordSha256(currentPasswordInput);
-          if (enteredHash !== storedHash) {
-            setPwNotice({ type: 'err', text: 'Mojooda Password ghalat hai. Ya Email OTP mode istemal karein.' });
+      if (!isCreatingFirstPassword) {
+        if (pwMode === 'CURRENT_PW') {
+          if (!currentPasswordInput.trim()) {
+            setPwNotice({ type: 'err', text: 'Pehle apna mojooda (Current) Password darj karein.' });
             return;
           }
-        }
-      } else {
-        const cleanOtp = pwOtpInput.replace(/\s+/g, '');
-        if (cleanOtp.length < 6) {
-          setPwNotice({ type: 'err', text: '6-digit Email OTP code darj karein.' });
-          return;
-        }
-        const verified = await verifySupabaseEmailOtp(email, cleanOtp);
-        let otpMatched = verified.ok;
-        if (!otpMatched && /^\d{6}$/.test(cleanOtp)) {
-          const [uCheck, cuCheck, otpRowsRes] = await Promise.all([
-            callSupabaseProxy({
-              table: 'users',
-              method: 'GET',
-              query: `device_id=eq.${encodeURIComponent(clientDeviceId)}&select=otp_code,email_otp,active_session_token&limit=1`,
-              timeoutMs: 6000,
-            }),
-            callSupabaseProxy({
-              table: 'client_users',
-              method: 'GET',
-              query: `device_id=eq.${encodeURIComponent(clientDeviceId)}&select=otp_code,email_otp,active_session_token&limit=1`,
-              timeoutMs: 6000,
-            }),
-            callSupabaseProxy({
-              table: 'otp_codes',
-              method: 'GET',
-              query: `email=ilike.${encodeURIComponent(email)}&order=created_at.desc&limit=3`,
-              timeoutMs: 6000,
-            }),
-          ]);
-          const extractOtpDigits = (val: any) => {
-            const s = String(val || '').trim();
-            if (s.startsWith('RESET_OTP:')) return s.split(':')[1] || '';
-            return s;
-          };
-          const uRow = Array.isArray(uCheck.data) ? uCheck.data[0] : null;
-          const cuRow = Array.isArray(cuCheck.data) ? cuCheck.data[0] : null;
-          if (
-            [
-              uRow?.otp_code,
-              uRow?.email_otp,
-              uRow?.active_session_token,
-              cuRow?.otp_code,
-              cuRow?.email_otp,
-              cuRow?.active_session_token,
-            ].some((v) => extractOtpDigits(v) === cleanOtp)
-          ) {
-            otpMatched = true;
+          const checkQuery =
+            clientDeviceId && !clientDeviceId.startsWith('RESET_')
+              ? `device_id=eq.${encodeURIComponent(clientDeviceId)}&select=password_hash&limit=1`
+              : `email=ilike.${encodeURIComponent(email)}&select=password_hash&limit=1`;
+          const uRes = await callSupabaseProxy({
+            table: 'users',
+            method: 'GET',
+            query: checkQuery,
+            timeoutMs: 7000,
+          });
+          const uRow = Array.isArray(uRes.data) ? uRes.data[0] : null;
+          const storedHash = String(uRow?.password_hash || '').trim();
+          if (storedHash) {
+            const enteredHash = await hashPasswordSha256(currentPasswordInput);
+            if (enteredHash !== storedHash) {
+              setPwNotice({ type: 'err', text: 'Mojooda Password ghalat hai. Ya Email OTP mode istemal karein.' });
+              return;
+            }
           }
-          if (!otpMatched && Array.isArray(otpRowsRes.data)) {
-            otpMatched = otpRowsRes.data.some(
-              (r: any) =>
-                String(r?.otp_code || r?.code || '').trim() === cleanOtp &&
-                String(r?.status || '').toUpperCase() !== 'USED'
-            );
+        } else {
+          const cleanOtp = pwOtpInput.replace(/\s+/g, '');
+          if (cleanOtp.length < 6) {
+            setPwNotice({ type: 'err', text: '6-digit Email OTP code darj karein.' });
+            return;
           }
+          const verified = await verifySupabaseEmailOtp(email, cleanOtp);
+          let otpMatched = verified.ok;
+          if (!otpMatched && /^\d{6}$/.test(cleanOtp)) {
+            const [uCheck, otpRowsRes] = await Promise.all([
+              callSupabaseProxy({
+                table: 'users',
+                method: 'GET',
+                query: `device_id=eq.${encodeURIComponent(clientDeviceId)}&select=otp_code,email_otp,active_session_token&limit=1`,
+                timeoutMs: 6000,
+              }),
+              callSupabaseProxy({
+                table: 'otp_codes',
+                method: 'GET',
+                query: `email=ilike.${encodeURIComponent(email)}&order=created_at.desc&limit=3`,
+                timeoutMs: 6000,
+              }),
+            ]);
+            const extractOtpDigits = (val: any) => {
+              const s = String(val || '').trim();
+              if (s.startsWith('RESET_OTP:')) return s.split(':')[1] || '';
+              return s;
+            };
+            const uRow = Array.isArray(uCheck.data) ? uCheck.data[0] : null;
+            if (
+              [uRow?.otp_code, uRow?.email_otp, uRow?.active_session_token].some(
+                (v) => extractOtpDigits(v) === cleanOtp
+              )
+            ) {
+              otpMatched = true;
+            }
+            if (!otpMatched && Array.isArray(otpRowsRes.data)) {
+              otpMatched = otpRowsRes.data.some(
+                (r: any) =>
+                  String(r?.otp_code || r?.code || '').trim() === cleanOtp &&
+                  String(r?.status || '').toUpperCase() !== 'USED'
+              );
+            }
+          }
+          if (!otpMatched) {
+            setPwNotice({ type: 'err', text: 'Email OTP code ghalat ya expire ho chuka hai.' });
+            return;
+          }
+          await syncEmailOtpVerifiedStatus({
+            deviceId: clientDeviceId,
+            email,
+            phone: authSession?.phone,
+          }).catch(() => {});
         }
-        if (!otpMatched) {
-          setPwNotice({ type: 'err', text: 'Email OTP code ghalat ya expire ho chuka hai.' });
-          return;
-        }
-        await syncEmailOtpVerifiedStatus({
-          deviceId: clientDeviceId,
-          email,
-          phone: authSession?.phone,
-        }).catch(() => {});
       }
 
       const currentSessionToken =
@@ -854,14 +892,34 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
         plainPassword: newPasswordInput,
         preserveActiveSessionToken: true,
         ...(currentSessionToken ? { activeSessionToken: currentSessionToken } : {}),
-        ...(pwMode === 'EMAIL_OTP' ? { otpVerified: true, emailVerified: true } : {}),
+        ...(!isCreatingFirstPassword && pwMode === 'EMAIL_OTP'
+          ? { otpVerified: true, emailVerified: true }
+          : {}),
       });
 
+      if (authSession) {
+        const updatedSess: ClientAuthSession = {
+          ...authSession,
+          hasPassword: true,
+          password: newPasswordInput,
+          plain_password: newPasswordInput,
+          password_hash: newHash,
+        };
+        saveAuthSession(updatedSess);
+        onUpdateAuthSession?.(updatedSess);
+      }
+      setCloudHasPassword(true);
+      setCloudPasswordChecked(true);
       setCurrentPasswordInput('');
       setPwOtpInput('');
       setNewPasswordInput('');
       setConfirmPasswordInput('');
-      setPwNotice({ type: 'ok', text: '✅ Naya Password kamyabi se update aur Cloud par sync ho gaya!' });
+      setPwNotice({
+        type: 'ok',
+        text: isCreatingFirstPassword
+          ? '✅ Naya Password create aur Cloud par save ho gaya! Ab aap Password se bhi login kar sakte hain.'
+          : '✅ Naya Password kamyabi se update aur Cloud par sync ho gaya!',
+      });
     } catch (err: any) {
       setPwNotice({ type: 'err', text: err?.message || 'Password update karne mein error aaya.' });
     } finally {
@@ -976,9 +1034,10 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
       ? cloudAccessInfo.serverNowMs
       : getEffectiveServerNowMs()) || Date.now();
   const daysRemaining =
-    cloudAccessInfo?.expiresAt && cloudAccessInfo.expiresAt > effectiveNow
-      ? Math.max(1, Math.ceil((cloudAccessInfo.expiresAt - effectiveNow) / 86400000))
-      : 0;
+    computeRemainingSubscriptionDays({
+      expiresAt: cloudAccessInfo?.expiresAt,
+      nowMs: effectiveNow,
+    }) ?? 0;
   const planStatusLabel = isOwnerAccount
     ? 'LIFETIME VIP (OWNER)'
     : cloudAccessInfo?.status === 'FREE'
@@ -1063,10 +1122,10 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
               />
             </div>
             <div className="min-w-0">
-              <h2 className="text-sm sm:text-base font-black text-[#F5B738] truncate">
+              <h2 className="text-sm sm:text-base font-black text-[#F5B738] leading-snug break-words">
                 Client Profile &amp; Account Settings
               </h2>
-              <p className="text-[10.5px] text-slate-300 truncate">
+              <p className="text-[10.5px] text-slate-300 leading-snug break-words">
                 {authSession?.name || companyName || 'Valued Client'} · {planStatusLabel}
               </p>
             </div>
@@ -1226,27 +1285,35 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
                 )}
 
               {/* Packages Cards Grid */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {visiblePackages.map((pkg, idx) => {
                   const PKG_THEMES = [
                     {
                       gradient: 'from-amber-500 to-yellow-600',
-                      borderSelected: 'border-amber-400 ring-2 ring-amber-400/50',
+                      cardTint: 'bg-gradient-to-br from-amber-500/15 via-slate-800/95 to-slate-900',
+                      borderDefault: 'border-amber-500/45 hover:border-amber-400/80',
+                      borderSelected: 'border-amber-400 ring-2 ring-amber-400/60',
                       Icon: Crown,
                     },
                     {
                       gradient: 'from-emerald-500 to-teal-600',
-                      borderSelected: 'border-emerald-400 ring-2 ring-emerald-400/50',
+                      cardTint: 'bg-gradient-to-br from-emerald-500/15 via-slate-800/95 to-slate-900',
+                      borderDefault: 'border-emerald-500/45 hover:border-emerald-400/80',
+                      borderSelected: 'border-emerald-400 ring-2 ring-emerald-400/60',
                       Icon: ShieldCheck,
                     },
                     {
                       gradient: 'from-blue-600 to-indigo-700',
-                      borderSelected: 'border-blue-400 ring-2 ring-blue-400/50',
+                      cardTint: 'bg-gradient-to-br from-blue-600/15 via-slate-800/95 to-slate-900',
+                      borderDefault: 'border-blue-500/45 hover:border-blue-400/80',
+                      borderSelected: 'border-blue-400 ring-2 ring-blue-400/60',
                       Icon: Zap,
                     },
                     {
                       gradient: 'from-purple-600 to-pink-600',
-                      borderSelected: 'border-purple-400 ring-2 ring-purple-400/50',
+                      cardTint: 'bg-gradient-to-br from-purple-600/15 via-slate-800/95 to-slate-900',
+                      borderDefault: 'border-purple-500/45 hover:border-purple-400/80',
+                      borderSelected: 'border-purple-400 ring-2 ring-purple-400/60',
                       Icon: Sparkles,
                     },
                   ];
@@ -1265,24 +1332,22 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
                   return (
                     <div
                       key={pkg.id || idx}
-                      className={`p-3.5 rounded-2xl bg-slate-800/95 border-2 shadow-lg flex flex-col justify-between space-y-3 ${
-                        isChosen
-                          ? theme.borderSelected
-                          : hasDiscount
-                          ? 'border-amber-500/70'
-                          : 'border-slate-700 hover:border-slate-500'
+                      className={`p-3.5 rounded-2xl bg-slate-800/95 ${theme.cardTint} border-2 shadow-lg flex flex-col justify-between space-y-3 transition-all ${
+                        isChosen ? theme.borderSelected : theme.borderDefault
                       }`}
                     >
                       <div className="space-y-2">
                         <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="flex items-start gap-2.5 min-w-0 flex-1">
                             <div
-                              className={`w-10 h-10 rounded-full bg-gradient-to-br ${theme.gradient} text-white flex items-center justify-center shrink-0 shadow-md ring-2 ring-white/20`}
+                              className={`w-10 h-10 rounded-full bg-gradient-to-br ${theme.gradient} text-white flex items-center justify-center shrink-0 shadow-md ring-2 ring-white/25`}
                             >
                               <PkgIcon className="w-5 h-5 text-white" />
                             </div>
-                            <div className="min-w-0">
-                              <div className="font-black text-white text-sm truncate">{pkg.name}</div>
+                            <div className="min-w-0 flex-1">
+                              <div className="font-black text-white text-xs sm:text-sm leading-tight break-words">
+                                {pkg.name}
+                              </div>
                               <span className="text-[10px] text-slate-300 font-mono uppercase">
                                 {pkg.planCode}
                               </span>
@@ -2277,7 +2342,7 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
                 )}
               </div>
 
-              {/* Password Change / Reset Section */}
+              {/* Password Create / Change / Reset Section */}
               <form
                 onSubmit={handleUpdatePassword}
                 className="p-3.5 rounded-xl bg-[#14181F] border border-slate-800 space-y-3"
@@ -2285,35 +2350,47 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="font-black text-[#F5B738] flex items-center gap-1.5">
                     <KeyRound className="w-4 h-4" />
-                    <span>Change or Reset Account Password</span>
+                    <span>
+                      {hasExistingPassword
+                        ? 'Change or Reset Account Password'
+                        : 'Create Password'}
+                    </span>
                   </div>
-                  <div className="flex items-center gap-1 bg-[#0C1017] p-0.5 rounded-lg border border-slate-800">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPwMode('CURRENT_PW');
-                        setPwNotice(null);
-                      }}
-                      className={`px-2.5 py-1 rounded text-[10.5px] font-bold cursor-pointer ${
-                        pwMode === 'CURRENT_PW' ? 'bg-[#F5B738] text-black' : 'text-slate-300'
-                      }`}
-                    >
-                      Current Password
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPwMode('EMAIL_OTP');
-                        setPwNotice(null);
-                      }}
-                      className={`px-2.5 py-1 rounded text-[10.5px] font-bold cursor-pointer ${
-                        pwMode === 'EMAIL_OTP' ? 'bg-[#F5B738] text-black' : 'text-slate-300'
-                      }`}
-                    >
-                      6-Digit Email OTP
-                    </button>
-                  </div>
+                  {hasExistingPassword && (
+                    <div className="flex items-center gap-1 bg-[#0C1017] p-0.5 rounded-lg border border-slate-800">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPwMode('CURRENT_PW');
+                          setPwNotice(null);
+                        }}
+                        className={`px-2.5 py-1 rounded text-[10.5px] font-bold cursor-pointer ${
+                          pwMode === 'CURRENT_PW' ? 'bg-[#F5B738] text-black' : 'text-slate-300'
+                        }`}
+                      >
+                        Current Password
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPwMode('EMAIL_OTP');
+                          setPwNotice(null);
+                        }}
+                        className={`px-2.5 py-1 rounded text-[10.5px] font-bold cursor-pointer ${
+                          pwMode === 'EMAIL_OTP' ? 'bg-[#F5B738] text-black' : 'text-slate-300'
+                        }`}
+                      >
+                        6-Digit Email OTP
+                      </button>
+                    </div>
+                  )}
                 </div>
+
+                {!hasExistingPassword && (
+                  <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/40 text-[11px] text-amber-200 leading-relaxed">
+                    Aap Google / Gmail se logged in hain aur abhi tak password set nahi hai — neeche apna naya Password create karein (Old Password ki zaroorat nahi).
+                  </div>
+                )}
 
                 {pwNotice && (
                   <div
@@ -2327,50 +2404,51 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
                   </div>
                 )}
 
-                {pwMode === 'CURRENT_PW' ? (
-                  <div>
-                    <label className="block text-[10.5px] font-bold text-slate-400 mb-1">
-                      Current Password
-                    </label>
-                    <input
-                      type={showPwPlain ? 'text' : 'password'}
-                      value={currentPasswordInput}
-                      onChange={(e) => setCurrentPasswordInput(e.target.value)}
-                      placeholder="Mojooda password darj karein"
-                      className="w-full px-3 py-2 rounded-lg bg-[#0C1017] border border-slate-700 text-white text-xs outline-none"
-                    />
-                  </div>
-                ) : (
-                  <div className="flex items-end gap-2 flex-wrap">
-                    <div className="flex-1 min-w-[180px]">
+                {hasExistingPassword &&
+                  (pwMode === 'CURRENT_PW' ? (
+                    <div>
                       <label className="block text-[10.5px] font-bold text-slate-400 mb-1">
-                        6-Digit Email OTP ({authSession?.email || 'Registered Email'})
+                        Current Password
                       </label>
                       <input
-                        type="text"
-                        value={pwOtpInput}
-                        onChange={(e) => setPwOtpInput(e.target.value)}
-                        placeholder="6-digit OTP code"
-                        className="w-full px-3 py-2 rounded-lg bg-[#0C1017] border border-slate-700 text-[#F5B738] font-mono font-bold text-xs outline-none"
+                        type={showPwPlain ? 'text' : 'password'}
+                        value={currentPasswordInput}
+                        onChange={(e) => setCurrentPasswordInput(e.target.value)}
+                        placeholder="Mojooda password darj karein"
+                        className="w-full px-3 py-2 rounded-lg bg-[#0C1017] border border-slate-700 text-white text-xs outline-none"
                       />
                     </div>
-                    <button
-                      type="button"
-                      disabled={isSavingPassword || pwOtpCooldown > 0}
-                      onClick={handleSendPasswordResetOtp}
-                      className="boss-flat-btn px-3 py-2 rounded-lg bg-sky-500/20 border border-sky-500/60 text-sky-300 hover:bg-sky-500 hover:text-black font-bold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                    >
-                      <Mail className="w-3.5 h-3.5" />
-                      <span>
-                        {pwOtpCooldown > 0
-                          ? `Resend (${pwOtpCooldown}s)`
-                          : pwOtpSent
-                          ? 'Resend OTP'
-                          : 'Send Email OTP'}
-                      </span>
-                    </button>
-                  </div>
-                )}
+                  ) : (
+                    <div className="flex items-end gap-2 flex-wrap">
+                      <div className="flex-1 min-w-[180px]">
+                        <label className="block text-[10.5px] font-bold text-slate-400 mb-1">
+                          6-Digit Email OTP ({authSession?.email || 'Registered Email'})
+                        </label>
+                        <input
+                          type="text"
+                          value={pwOtpInput}
+                          onChange={(e) => setPwOtpInput(e.target.value)}
+                          placeholder="6-digit OTP code"
+                          className="w-full px-3 py-2 rounded-lg bg-[#0C1017] border border-slate-700 text-[#F5B738] font-mono font-bold text-xs outline-none"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isSavingPassword || pwOtpCooldown > 0}
+                        onClick={handleSendPasswordResetOtp}
+                        className="boss-flat-btn px-3 py-2 rounded-lg bg-sky-500/20 border border-sky-500/60 text-sky-300 hover:bg-sky-500 hover:text-black font-bold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Mail className="w-3.5 h-3.5" />
+                        <span>
+                          {pwOtpCooldown > 0
+                            ? `Resend (${pwOtpCooldown}s)`
+                            : pwOtpSent
+                            ? 'Resend OTP'
+                            : 'Send Email OTP'}
+                        </span>
+                      </button>
+                    </div>
+                  ))}
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <div>
@@ -2399,13 +2477,13 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
 
                   <div>
                     <label className="block text-[10.5px] font-bold text-slate-400 mb-1">
-                      Confirm New Password
+                      Confirm Password
                     </label>
                     <input
                       type={showPwPlain ? 'text' : 'password'}
                       value={confirmPasswordInput}
                       onChange={(e) => setConfirmPasswordInput(e.target.value)}
-                      placeholder="Confirm naya password"
+                      placeholder="Confirm password"
                       className="w-full px-3 py-2 rounded-lg bg-[#0C1017] border border-slate-700 text-white text-xs outline-none"
                       required
                     />
@@ -2418,7 +2496,11 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
                     disabled={isSavingPassword}
                     className="boss-flat-btn px-4 py-2 rounded-lg bg-[#F5B738] hover:bg-amber-400 text-black font-black text-xs cursor-pointer disabled:opacity-60"
                   >
-                    {isSavingPassword ? 'Saving Password...' : 'Save New Password'}
+                    {isSavingPassword
+                      ? 'Saving Password...'
+                      : hasExistingPassword
+                      ? 'Save New Password'
+                      : 'Create Password'}
                   </button>
                 </div>
               </form>

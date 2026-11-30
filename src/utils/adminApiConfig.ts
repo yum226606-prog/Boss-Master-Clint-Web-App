@@ -149,6 +149,20 @@ export interface ClientAuthSession {
   isBlocked?: boolean;
   activeSessionToken?: string;
   userRole?: BossUserRole;
+  hasPassword?: boolean;
+  password?: string;
+  plain_password?: string;
+  password_hash?: string;
+}
+
+export function hasUserPasswordSet(record: any): boolean {
+  if (!record || typeof record !== 'object') return false;
+  if (record.hasPassword === true) return true;
+  const candidates = [record.password, record.plain_password, record.password_hash];
+  return candidates.some((v) => {
+    const s = String(v ?? '').trim();
+    return s.length > 0 && s.toLowerCase() !== 'null' && s.toLowerCase() !== 'undefined';
+  });
 }
 
 /**
@@ -1358,7 +1372,6 @@ export function resolveUserRole(params: {
   phone?: string;
   cnic?: string;
   matchedUser?: any | null;
-  matchedClientUser?: any | null;
   matchedSub?: any | null;
   matchedUac?: any | null;
   masterCfg?: Record<string, any>;
@@ -1371,7 +1384,6 @@ export function resolveUserRole(params: {
   const email = String(
     params.email ||
       params.matchedUser?.email ||
-      params.matchedClientUser?.email ||
       params.matchedSub?.email ||
       params.matchedUac?.email ||
       ''
@@ -1382,7 +1394,6 @@ export function resolveUserRole(params: {
     String(
       params.phone ||
         params.matchedUser?.phone ||
-        params.matchedClientUser?.phone ||
         params.matchedSub?.phone ||
         params.matchedUac?.phone ||
         ''
@@ -1392,7 +1403,6 @@ export function resolveUserRole(params: {
     String(
       params.cnic ||
         params.matchedUser?.cnic ||
-        params.matchedClientUser?.cnic ||
         params.matchedSub?.cnic ||
         params.matchedUac?.cnic ||
         ''
@@ -1412,7 +1422,6 @@ export function resolveUserRole(params: {
 
   const rows = [
     params.matchedUser,
-    params.matchedClientUser,
     params.matchedSub,
     params.matchedUac,
   ].filter(Boolean);
@@ -1531,22 +1540,102 @@ export function parseTimestampMs(val: any): number {
   if (val === null || val === undefined || val === '') return 0;
   if (typeof val === 'number') {
     if (!Number.isFinite(val) || val <= 0) return 0;
-    return val < 1e12 ? val * 1000 : val;
+    if (val >= 1e15) return Math.round(val / 1000);
+    if (val >= 1e12) return Math.round(val);
+    if (val >= 1e9) return Math.round(val * 1000);
+    return 0;
   }
   const str = String(val).trim();
   if (!str) return 0;
   if (/^\d+(\.\d+)?$/.test(str)) {
     const num = Number(str);
     if (!Number.isFinite(num) || num <= 0) return 0;
-    return num < 1e12 ? num * 1000 : num;
+    if (num >= 1e15) return Math.round(num / 1000);
+    if (num >= 1e12) return Math.round(num);
+    if (num >= 1e9) return Math.round(num * 1000);
+    return 0;
   }
   const parsed = Date.parse(str);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
+/**
+ * Normalizes any subscription expiry input (epoch ms, microseconds, epoch seconds, ISO date, or positive day count)
+ * into a clean epoch milliseconds timestamp.
+ */
+export function normalizeExpiryEpochMs(val: any, nowMs = Date.now()): number {
+  if (val === null || val === undefined || val === '') return 0;
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val) || val <= 0) return 0;
+    if (val >= 1e15) return Math.round(val / 1000);
+    if (val >= 1e12) return Math.round(val);
+    if (val >= 1e9) return Math.round(val * 1000);
+    if (val <= 36500) {
+      const refNow = nowMs > 1e12 ? nowMs : Date.now();
+      return refNow + Math.round(val * 86400000);
+    }
+    return 0;
+  }
+  const str = String(val).trim();
+  if (!str) return 0;
+  if (/^\d+(\.\d+)?$/.test(str)) {
+    return normalizeExpiryEpochMs(Number(str), nowMs);
+  }
+  const parsed = Date.parse(str);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+/**
+ * Safely computes remaining subscription days from subscription_expiry / activated_until / remaining_days.
+ * Always converts ms timestamps (> 1000000000000) via Math.ceil((expiryMs - nowMs) / 86400000)
+ * so raw timestamps can never appear as absurd day counts (e.g. 10936006d).
+ */
+export function computeRemainingSubscriptionDays(params: {
+  expiresAt?: any;
+  remainingDays?: any;
+  nowMs?: number;
+}): number | null {
+  const nowMs = params.nowMs && params.nowMs > 1e12 ? params.nowMs : Date.now();
+
+  if (params.expiresAt !== null && params.expiresAt !== undefined && params.expiresAt !== '') {
+    const rawNum = Number(params.expiresAt);
+    if (Number.isFinite(rawNum) && rawNum > 0 && rawNum <= 36500) {
+      return Math.max(1, Math.ceil(rawNum));
+    }
+    const expMs = normalizeExpiryEpochMs(params.expiresAt, nowMs);
+    if (expMs > 1e12) {
+      if (expMs <= nowMs) return 0;
+      const days = Math.ceil((expMs - nowMs) / 86400000);
+      return Math.min(36500, Math.max(1, days));
+    }
+  }
+
+  if (
+    params.remainingDays !== null &&
+    params.remainingDays !== undefined &&
+    params.remainingDays !== ''
+  ) {
+    const remNum = Number(params.remainingDays);
+    if (Number.isFinite(remNum) && remNum > 0) {
+      if (remNum > 1e9) {
+        const expMs = normalizeExpiryEpochMs(remNum, nowMs);
+        if (expMs <= nowMs) return 0;
+        return Math.min(36500, Math.max(1, Math.ceil((expMs - nowMs) / 86400000)));
+      }
+      return Math.min(36500, Math.max(1, Math.ceil(remNum)));
+    }
+    const parsedStrMs = parseTimestampMs(params.remainingDays);
+    if (parsedStrMs > 1e12) {
+      if (parsedStrMs <= nowMs) return 0;
+      return Math.min(36500, Math.max(1, Math.ceil((parsedStrMs - nowMs) / 86400000)));
+    }
+  }
+
+  return null;
+}
+
 export interface ExistingComboMatchResult {
   matchedUser: any | null;
-  matchedClientUser: any | null;
   matchedSub: any | null;
   matchedUac: any | null;
   matchedFields: string[];
@@ -1563,7 +1652,7 @@ export interface ExistingComboMatchResult {
  * Falls back gracefully if a table lacks optional columns.
  */
 export async function fetchDuplicateCheckRows(
-  table: 'users' | 'client_users' | 'subscriptions',
+  table: 'users' | 'subscriptions',
   timeoutMs = 7000
 ): Promise<{ ok: boolean; rows: any[]; error?: string }> {
   const queries = [
@@ -1650,7 +1739,7 @@ export function computeExpiredTrialCarryForward(
 }
 
 /**
- * Strict Anti-Fake ID & Duplicate Account Check across users, client_users, subscriptions & userAccessControl:
+ * Strict Anti-Fake ID & Duplicate Account Check across users, subscriptions & userAccessControl:
  * Matches CNIC, Email, Phone Number, Device ID, Public IP Address, or MAC/Device Fingerprint.
  */
 export function findExistingAccountComboMatch(params: {
@@ -1661,7 +1750,6 @@ export function findExistingAccountComboMatch(params: {
   ipAddress?: string;
   macAddress?: string;
   usersList: any[];
-  clientUsersList?: any[];
   subsList: any[];
   uacList?: any[];
   identityOnly?: boolean;
@@ -1714,7 +1802,6 @@ export function findExistingAccountComboMatch(params: {
   const matchedReasons = new Set<string>();
   const matchedRows: any[] = [];
   let matchedUser: any | null = null;
-  let matchedClientUser: any | null = null;
   let matchedSub: any | null = null;
   let matchedUac: any | null = null;
 
@@ -1724,15 +1811,6 @@ export function findExistingAccountComboMatch(params: {
       reasons.forEach((x) => matchedReasons.add(x));
       matchedRows.push(u);
       if (!matchedUser) matchedUser = u;
-    }
-  }
-
-  for (const cu of params.clientUsersList || []) {
-    const reasons = getRowMatchReasons(cu);
-    if (reasons.length > 0) {
-      reasons.forEach((x) => matchedReasons.add(x));
-      matchedRows.push(cu);
-      if (!matchedClientUser) matchedClientUser = cu;
     }
   }
 
@@ -1754,10 +1832,9 @@ export function findExistingAccountComboMatch(params: {
     }
   }
 
-  // Link companion user/client_user/sub row by existing matched record's identity or device_id
+  // Link companion user/sub row by existing matched record's identity or device_id
   const anchorDev = String(
     matchedUser?.device_id ||
-      matchedClientUser?.device_id ||
       matchedSub?.device_id ||
       matchedUac?.device_id ||
       ''
@@ -1770,15 +1847,9 @@ export function findExistingAccountComboMatch(params: {
     matchedUser =
       (params.usersList || []).find((u) => String(u?.device_id || '').trim() === anchorDev) || null;
   }
-  if (!matchedClientUser && anchorDev && !anchorDev.startsWith('RESET_')) {
-    matchedClientUser =
-      (params.clientUsersList || []).find((u) => String(u?.device_id || '').trim() === anchorDev) ||
-      null;
-  }
 
   const existingDeviceId = String(
     matchedUser?.device_id ||
-      matchedClientUser?.device_id ||
       matchedSub?.device_id ||
       matchedUac?.device_id ||
       matchedUac?.deviceId ||
@@ -1812,7 +1883,6 @@ export function findExistingAccountComboMatch(params: {
 
   return {
     matchedUser,
-    matchedClientUser,
     matchedSub,
     matchedUac,
     matchedFields: Array.from(matchedReasons),
@@ -1842,7 +1912,6 @@ export interface EvaluatedCloudAccess {
   accountRemovedReason: string;
   cloudDeviceId: string;
   matchedUser: any | null;
-  matchedClientUser: any | null;
   matchedSub: any | null;
   matchedUac: any | null;
 }
@@ -1887,7 +1956,6 @@ export function evaluateClientAccessState(params: {
   clientIpAddress?: string;
   clientMacAddress?: string;
   usersList: any[];
-  clientUsersList?: any[];
   subsList: any[];
   masterCfg: Record<string, any>;
   serverNowMs?: number;
@@ -1906,7 +1974,6 @@ export function evaluateClientAccessState(params: {
       : getEffectiveServerNowMs();
 
   const usersList = sortRowsByLatestTimestamp(params.usersList || []);
-  const clientUsersList = sortRowsByLatestTimestamp(params.clientUsersList || []);
   const subsList = sortRowsByLatestTimestamp(params.subsList || []);
 
   const targetPhoneDigits = normalizePhoneDigits(session?.phone || '');
@@ -1996,8 +2063,7 @@ export function evaluateClientAccessState(params: {
   };
 
   const matchedUser = findBestMatchedRecord(usersList);
-  const matchedClientUser = findBestMatchedRecord(clientUsersList);
-  const effectiveUser = matchedUser || matchedClientUser;
+  const effectiveUser = matchedUser;
   const matchedSub = findBestMatchedRecord(subsList);
   const uacList = Array.isArray(masterCfg?.userAccessControl)
     ? masterCfg.userAccessControl
@@ -2005,12 +2071,11 @@ export function evaluateClientAccessState(params: {
   const matchedUac: any = findBestMatchedRecord(uacList);
 
   const userDevId = String(matchedUser?.device_id || '').trim();
-  const clientUserDevId = String(matchedClientUser?.device_id || '').trim();
   const subDevId = String(matchedSub?.device_id || '').trim();
   const uacDevId = String(matchedUac?.device_id || matchedUac?.deviceId || '').trim();
 
-  const liveDeviceCandidates = [userDevId, clientUserDevId].filter(Boolean);
-  const allDeviceCandidates = [userDevId, clientUserDevId, subDevId, uacDevId].filter(Boolean);
+  const liveDeviceCandidates = [userDevId].filter(Boolean);
+  const allDeviceCandidates = [userDevId, subDevId, uacDevId].filter(Boolean);
 
   const nowRef = effectiveServerNowMs || Date.now();
   const isRecentLogin = session?.loggedInAt
@@ -2024,7 +2089,7 @@ export function evaluateClientAccessState(params: {
       cnic: targetCnicDigits,
       masterCfg,
     }) ||
-      [matchedUser, matchedClientUser, matchedSub, matchedUac].some(
+      [matchedUser, matchedSub, matchedUac].some(
         (r) =>
           r?.is_owner === true ||
           r?.isOwner === true ||
@@ -2034,21 +2099,17 @@ export function evaluateClientAccessState(params: {
 
   const allowMultiAccount = Boolean(
     earlyIsOwner ||
-      checkIsMultiAccountAllowed([matchedUser, matchedClientUser, matchedSub, matchedUac])
+      checkIsMultiAccountAllowed([matchedUser, matchedSub, matchedUac])
   );
 
   // Single-Device Active Session Check (active_session_token)
-  // Ignore temporary password-reset tokens (RESET_OTP:...) and allow cross-table healing if either users or client_users matches localSessionToken
+  // Ignore temporary password-reset tokens (RESET_OTP:...)
   const rawUserToken = String(matchedUser?.active_session_token || '').trim();
-  const rawClientToken = String(matchedClientUser?.active_session_token || '').trim();
   const validUserToken = rawUserToken && !rawUserToken.startsWith('RESET_') ? rawUserToken : '';
-  const validClientToken = rawClientToken && !rawClientToken.startsWith('RESET_') ? rawClientToken : '';
   const primaryTokenMatches = Boolean(
-    localSessionToken &&
-      ((validUserToken && validUserToken === localSessionToken) ||
-        (validClientToken && validClientToken === localSessionToken))
+    localSessionToken && validUserToken && validUserToken === localSessionToken
   );
-  const cloudSessionToken = validUserToken || validClientToken || '';
+  const cloudSessionToken = validUserToken || '';
   const sessionConflict = Boolean(
     !allowMultiAccount &&
       session &&
@@ -2062,8 +2123,8 @@ export function evaluateClientAccessState(params: {
   const primaryBoundToSession = Boolean(
     session?.deviceId &&
       !session.deviceId.startsWith('RESET_') &&
-      ((userDevId && userDevId === session.deviceId) ||
-        (clientUserDevId && clientUserDevId === session.deviceId))
+      userDevId &&
+      userDevId === session.deviceId
   );
 
   // Determine whether a RESET_ device_id is a fresh Admin Reset (never let stale UAC snapshot or stale secondary table cause a logout loop)
@@ -2080,7 +2141,7 @@ export function evaluateClientAccessState(params: {
       parseTimestampMs(row?.last_seen),
       parseTimestampMs(row?.last_cloud_sync)
     );
-    // If another live primary table already bound this session token & device AFTER the reset timestamp, treat leftover RESET_ as stale
+    // If users table already bound this session token & device AFTER the reset timestamp, treat leftover RESET_ as stale
     if (
       primaryTokenMatches &&
       primaryBoundToSession &&
@@ -2097,7 +2158,7 @@ export function evaluateClientAccessState(params: {
     }
     if (
       isUacSnapshot &&
-      (matchedUser || matchedClientUser) &&
+      matchedUser &&
       rowSyncTs > 0 &&
       sessionLoggedInAt > rowSyncTs
     ) {
@@ -2108,7 +2169,6 @@ export function evaluateClientAccessState(params: {
 
   const resetDeviceId =
     (isFreshResetCandidate(userDevId, matchedUser) ? userDevId : '') ||
-    (isFreshResetCandidate(clientUserDevId, matchedClientUser) ? clientUserDevId : '') ||
     (isFreshResetCandidate(subDevId, matchedSub) ? subDevId : '') ||
     (isFreshResetCandidate(uacDevId, matchedUac, true) ? uacDevId : '');
   const cloudDeviceId =
@@ -2120,10 +2180,6 @@ export function evaluateClientAccessState(params: {
     parseTimestampMs(matchedUser?.forced_logout_at),
     parseTimestampMs(matchedUser?.forcedLogoutAt),
     parseTimestampMs(matchedUser?.forceLogoutAt),
-    parseTimestampMs(matchedClientUser?.force_logout_at),
-    parseTimestampMs(matchedClientUser?.forced_logout_at),
-    parseTimestampMs(matchedClientUser?.forcedLogoutAt),
-    parseTimestampMs(matchedClientUser?.forceLogoutAt),
     parseTimestampMs(matchedSub?.force_logout_at),
     parseTimestampMs(matchedSub?.forced_logout_at),
     parseTimestampMs(matchedSub?.forcedLogoutAt),
@@ -2137,8 +2193,7 @@ export function evaluateClientAccessState(params: {
   );
   const liveSyncWatermark = Math.max(
     sessionLoggedInAt,
-    parseTimestampMs(matchedUser?.last_cloud_sync),
-    parseTimestampMs(matchedClientUser?.last_cloud_sync)
+    parseTimestampMs(matchedUser?.last_cloud_sync)
   );
   const effectiveUacForceLogoutTs =
     uacForceLogoutTs > 0 &&
@@ -2184,9 +2239,8 @@ export function evaluateClientAccessState(params: {
 
   // Check if any matching record (Account, Device ID, IP, MAC, CNIC, or Email) is blocked
   const blockedAnyRecord =
-    [matchedUser, matchedClientUser, matchedSub, matchedUac].find(isRowBlocked) ||
+    [matchedUser, matchedSub, matchedUac].find(isRowBlocked) ||
     usersList.find((r) => matchesHardwareOrNetwork(r) && isRowBlocked(r)) ||
-    clientUsersList.find((r) => matchesHardwareOrNetwork(r) && isRowBlocked(r)) ||
     subsList.find((r) => matchesHardwareOrNetwork(r) && isRowBlocked(r)) ||
     uacList.find((r: any) => matchesHardwareOrNetwork(r) && isRowBlocked(r)) ||
     null;
@@ -2213,23 +2267,19 @@ export function evaluateClientAccessState(params: {
     email:
       targetEmail ||
       matchedUser?.email ||
-      matchedClientUser?.email ||
       matchedSub?.email ||
       matchedUac?.email,
     phone:
       targetPhoneDigits ||
       matchedUser?.phone ||
-      matchedClientUser?.phone ||
       matchedSub?.phone ||
       matchedUac?.phone,
     cnic:
       targetCnicDigits ||
       matchedUser?.cnic ||
-      matchedClientUser?.cnic ||
       matchedSub?.cnic ||
       matchedUac?.cnic,
     matchedUser,
-    matchedClientUser,
     matchedSub,
     matchedUac,
     masterCfg,
@@ -2251,12 +2301,12 @@ export function evaluateClientAccessState(params: {
   const isLifetimeFlag = Boolean(
     isOwnerUser ||
       isRowLifetime(matchedUser) ||
-      isRowLifetime(matchedClientUser) ||
       isRowLifetime(matchedSub) ||
       isRowLifetime(matchedUac)
   );
 
-  const rawCloudExpiry = Math.max(
+  const expiryRefNow = effectiveServerNowMs > 1e12 ? effectiveServerNowMs : Date.now();
+  const parsedCloudExpiry = Math.max(
     0,
     ...[
       matchedSub?.activated_until_ms,
@@ -2273,13 +2323,6 @@ export function evaluateClientAccessState(params: {
       matchedUser?.expiryDate,
       matchedUser?.expires_at,
       matchedUser?.trial_end,
-      matchedClientUser?.activated_until_ms,
-      matchedClientUser?.activated_until,
-      matchedClientUser?.subscription_expiry,
-      matchedClientUser?.expiry_date,
-      matchedClientUser?.expiryDate,
-      matchedClientUser?.expires_at,
-      matchedClientUser?.trial_end,
       matchedUac?.subscription_expiry,
       matchedUac?.expiry_date,
       matchedUac?.expiryDate,
@@ -2289,8 +2332,20 @@ export function evaluateClientAccessState(params: {
       matchedUac?.activated_until,
       matchedUac?.activated_until_ms,
       matchedUac?.trialExpiresAt,
-    ].map(parseTimestampMs)
+    ].map((v) => normalizeExpiryEpochMs(v, expiryRefNow))
   );
+  const fallbackRemainingDaysExpiry =
+    parsedCloudExpiry > 0
+      ? parsedCloudExpiry
+      : Math.max(
+          0,
+          ...[
+            matchedSub?.remaining_days,
+            matchedUser?.remaining_days,
+            matchedUac?.remaining_days,
+          ].map((v) => normalizeExpiryEpochMs(v, expiryRefNow))
+        );
+  const rawCloudExpiry = fallbackRemainingDaysExpiry;
 
   const rawTrialStart =
     [
@@ -2299,8 +2354,6 @@ export function evaluateClientAccessState(params: {
       matchedUser?.trial_start,
       matchedUser?.trial_start_time,
       matchedUser?.registered_at_epoch_ms,
-      matchedClientUser?.trial_start,
-      matchedClientUser?.trial_start_time,
       matchedUac?.trial_start_time,
       matchedUac?.trialStartTime,
       session?.trialStartTime,
@@ -2334,7 +2387,6 @@ export function evaluateClientAccessState(params: {
     isOwnerUser ||
       (!userExplicitTrialRevoke &&
         (isRowExplicitlyActivated(matchedUser) ||
-          isRowExplicitlyActivated(matchedClientUser) ||
           isRowExplicitlyActivated(matchedSub) ||
           isRowExplicitlyActivated(matchedUac)))
   );
@@ -2366,7 +2418,6 @@ export function evaluateClientAccessState(params: {
         matchedSub?.subscription_tier ||
         matchedSub?.package_name ||
         matchedUser?.package_name ||
-        matchedClientUser?.subscription_tier ||
         matchedUac?.subscription_tier ||
         matchedUac?.packagePlan ||
         matchedUac?.planName ||
@@ -2442,10 +2493,8 @@ export function evaluateClientAccessState(params: {
       (blockRulesMatch ||
         Boolean(blockedAnyRecord) ||
         isRowAdminDeleted(matchedUser) ||
-        isRowAdminDeleted(matchedClientUser) ||
-        (!matchedUser && !matchedClientUser && isRowAdminDeleted(matchedSub)) ||
+        (!matchedUser && isRowAdminDeleted(matchedSub)) ||
         isRowBlocked(matchedUser) ||
-        isRowBlocked(matchedClientUser) ||
         isRowBlocked(matchedSub))
   );
 
@@ -2453,7 +2502,7 @@ export function evaluateClientAccessState(params: {
     !isOwnerUser &&
       !isPaidActivated &&
       !isRecentLogin &&
-      (isRowSelfDeleted(matchedUser) || isRowSelfDeleted(matchedClientUser))
+      isRowSelfDeleted(matchedUser)
   );
 
   const accountRemovedReason = accountRemovedByAdmin
@@ -2464,7 +2513,7 @@ export function evaluateClientAccessState(params: {
 
   // Keep carried-forward / explicitly expired trial users expired even if Admin changes global trialDays
   if (!isOwnerUser && status === 'TRIAL' && !isPaidActivated && !isLifetimeFlag) {
-    const isExplicitlyExpiredTrial = [matchedUser, matchedClientUser, matchedSub, matchedUac].some(
+    const isExplicitlyExpiredTrial = [matchedUser, matchedSub, matchedUac].some(
       (r) =>
         r &&
         (['EXPIRED', 'TRIAL_EXPIRED'].includes(
@@ -2518,7 +2567,6 @@ export function evaluateClientAccessState(params: {
     accountRemovedReason,
     cloudDeviceId,
     matchedUser: effectiveUser,
-    matchedClientUser,
     matchedSub,
     matchedUac,
   };
@@ -2654,13 +2702,6 @@ export async function syncGpsToSupabaseUser(
         timeoutMs: 6000,
       }),
       callSupabaseProxy({
-        table: 'client_users',
-        method: 'PATCH',
-        query: `device_id=eq.${encodeURIComponent(cleanDev)}`,
-        payload,
-        timeoutMs: 6000,
-      }),
-      callSupabaseProxy({
         table: 'subscriptions',
         method: 'PATCH',
         query: `device_id=eq.${encodeURIComponent(cleanDev)}`,
@@ -2676,13 +2717,6 @@ export async function syncGpsToSupabaseUser(
     await Promise.allSettled([
       callSupabaseProxy({
         table: 'users',
-        method: 'PATCH',
-        query: `email=eq.${encodeURIComponent(cleanEmail)}`,
-        payload,
-        timeoutMs: 6000,
-      }),
-      callSupabaseProxy({
-        table: 'client_users',
         method: 'PATCH',
         query: `email=eq.${encodeURIComponent(cleanEmail)}`,
         payload,
@@ -3545,19 +3579,6 @@ export async function collectAndSyncUserTelemetryToSupabase(params: {
         timeoutMs: 7000,
       }),
       callSupabaseProxy({
-        table: 'client_users',
-        method: 'PATCH',
-        query: devQuery,
-        payload: {
-          ...networkTelemetry,
-          device_model: model,
-          fingerprint_enabled: Boolean(bio),
-          is_online: params.isOnline !== undefined ? params.isOnline : true,
-          last_seen: nowIso,
-        },
-        timeoutMs: 7000,
-      }),
-      callSupabaseProxy({
         table: 'subscriptions',
         method: 'PATCH',
         query: devQuery,
@@ -3590,6 +3611,103 @@ export async function markUserOfflineInSupabase(deviceId: string): Promise<void>
   } catch {
     // non-fatal
   }
+}
+
+/**
+ * Release the user's device lock on explicit user-initiated Logout:
+ * Clears active_session_token, is_online, and device_id across users and subscriptions,
+ * while strictly keeping anti-trial-abuse flags (trial_used, mac_address) intact.
+ */
+export async function releaseDeviceLockOnExplicitLogout(params: {
+  deviceId?: string;
+  userId?: string;
+  email?: string;
+  phone?: string;
+}): Promise<void> {
+  const cleanDev = String(params.deviceId || '').trim();
+  const cleanUid = String(params.userId || '').trim();
+  const cleanEmail = String(params.email || '').trim().toLowerCase();
+  const cleanPhone = String(params.phone || '').trim();
+  const nowIso = new Date().toISOString();
+
+  const clauses: string[] = [];
+  if (cleanDev && cleanDev !== 'DEV-CLIENT-DEFAULT' && !cleanDev.startsWith('RESET_')) {
+    clauses.push(`device_id.eq.${encodeURIComponent(cleanDev)}`);
+  }
+  if (cleanUid && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanUid)) {
+    clauses.push(`id.eq.${encodeURIComponent(cleanUid)}`);
+  }
+  if (cleanEmail && cleanEmail.includes('@')) {
+    clauses.push(`email.ilike.${encodeURIComponent(cleanEmail)}`);
+  }
+  if (cleanPhone) {
+    clauses.push(...buildPakPhoneOrFilterClauses(cleanPhone, false));
+  }
+  const uniqueClauses = Array.from(new Set(clauses));
+  const orQuery = uniqueClauses.length > 0 ? `or=(${uniqueClauses.join(',')})` : '';
+  const devFallbackQuery =
+    cleanDev && cleanDev !== 'DEV-CLIENT-DEFAULT' && !cleanDev.startsWith('RESET_')
+      ? `device_id=eq.${encodeURIComponent(cleanDev)}`
+      : cleanEmail && cleanEmail.includes('@')
+      ? `email=ilike.${encodeURIComponent(cleanEmail)}`
+      : cleanPhone
+      ? `phone=eq.${encodeURIComponent(cleanPhone)}`
+      : '';
+  const queryToUse = orQuery || devFallbackQuery;
+  if (!queryToUse) return;
+
+  const releaseTable = async (
+    table: 'users' | 'subscriptions',
+    includeLastSeen: boolean
+  ) => {
+    const nullPayload: Record<string, any> = {
+      active_session_token: null,
+      is_online: false,
+      device_id: null,
+      ...(includeLastSeen ? { last_seen: nowIso } : { updated_at: nowIso }),
+    };
+    try {
+      const res = await callSupabaseProxy({
+        table,
+        method: 'PATCH',
+        query: queryToUse,
+        payload: nullPayload,
+        timeoutMs: 5000,
+      });
+      if (!res.ok && res.status === 400) {
+        const errLower = String(res.error || '').toLowerCase();
+        if (errLower.includes('null') || errLower.includes('23502')) {
+          await callSupabaseProxy({
+            table,
+            method: 'PATCH',
+            query: queryToUse,
+            payload: {
+              active_session_token: null,
+              is_online: false,
+              device_id: '',
+              ...(includeLastSeen ? { last_seen: nowIso } : { updated_at: nowIso }),
+            },
+            timeoutMs: 4000,
+          });
+        } else if (devFallbackQuery && queryToUse !== devFallbackQuery) {
+          await callSupabaseProxy({
+            table,
+            method: 'PATCH',
+            query: devFallbackQuery,
+            payload: nullPayload,
+            timeoutMs: 4000,
+          });
+        }
+      }
+    } catch {
+      // non-fatal on offline logout
+    }
+  };
+
+  await Promise.allSettled([
+    releaseTable('users', true),
+    releaseTable('subscriptions', false),
+  ]);
 }
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -3686,16 +3804,15 @@ export function buildScopedSubscriptionQuery(params: {
 }
 
 /**
- * Query BOTH `users` and `client_users` using `.or(...)` with strict 400-safe `.eq` fallback.
+ * Query `users` using `.or(...)` with strict 400-safe `.eq` fallback.
  */
-export async function queryUsersAndClientUsersByOrFilter(params: {
+export async function queryUsersByOrFilter(params: {
   primaryClauses: string[];
   fallbackEqClauses?: string[];
   limit?: number;
   timeoutMs?: number;
 }): Promise<{
   usersRes: { ok: boolean; status: number; data: any[]; error?: string };
-  clientUsersRes: { ok: boolean; status: number; data: any[]; error?: string };
 }> {
   const limit = params.limit ?? 10;
   const timeoutMs = params.timeoutMs ?? 8000;
@@ -3706,34 +3823,26 @@ export async function queryUsersAndClientUsersByOrFilter(params: {
   if (uniquePrimary.length === 0) {
     return {
       usersRes: { ok: true, status: 200, data: [] },
-      clientUsersRes: { ok: true, status: 200, data: [] },
     };
   }
   const primaryQuery = `or=(${uniquePrimary.join(',')})&select=*&limit=${limit}`;
   const fallbackQuery = `or=(${uniqueFallback.join(',')})&select=*&limit=${limit}`;
 
-  const fetchOne = async (table: 'users' | 'client_users') => {
-    const res = await callSupabaseProxy({
-      table,
+  let usersRes = await callSupabaseProxy({
+    table: 'users',
+    method: 'GET',
+    query: primaryQuery,
+    timeoutMs,
+  });
+  if (!usersRes.ok && usersRes.status === 400 && fallbackQuery !== primaryQuery) {
+    usersRes = await callSupabaseProxy({
+      table: 'users',
       method: 'GET',
-      query: primaryQuery,
+      query: fallbackQuery,
       timeoutMs,
     });
-    if (!res.ok && res.status === 400 && fallbackQuery !== primaryQuery) {
-      return callSupabaseProxy({
-        table,
-        method: 'GET',
-        query: fallbackQuery,
-        timeoutMs,
-      });
-    }
-    return res;
-  };
+  }
 
-  const [usersRes, clientUsersRes] = await Promise.all([
-    fetchOne('users'),
-    fetchOne('client_users'),
-  ]);
   return {
     usersRes: {
       ok: Boolean(usersRes.ok),
@@ -3741,17 +3850,11 @@ export async function queryUsersAndClientUsersByOrFilter(params: {
       data: Array.isArray(usersRes.data) ? usersRes.data : [],
       error: usersRes.error,
     },
-    clientUsersRes: {
-      ok: Boolean(clientUsersRes.ok),
-      status: Number(clientUsersRes.status || 0),
-      data: Array.isArray(clientUsersRes.data) ? clientUsersRes.data : [],
-      error: clientUsersRes.error,
-    },
   };
 }
 
 /**
- * Pull current user's latest rows from Supabase ('users', 'client_users', 'subscriptions')
+ * Pull current user's latest rows from Supabase ('users' and 'subscriptions')
  * using email (lowercase), phone, id, device_id & cnic with automatic 400-safe fallback.
  */
 export async function fetchMultiKeyUserRecords(params: {
@@ -3762,7 +3865,6 @@ export async function fetchMultiKeyUserRecords(params: {
   cnic?: string;
 }): Promise<{
   usersRes: { ok: boolean; status: number; data: any[] };
-  clientUsersRes: { ok: boolean; status: number; data: any[] };
   subsRes: { ok: boolean; status: number; data: any[] };
 }> {
   const emptyRes = { ok: true, status: 200, data: [] as any[] };
@@ -3786,7 +3888,7 @@ export async function fetchMultiKeyUserRecords(params: {
   });
 
   const safeTableFetch = async (
-    table: 'users' | 'client_users' | 'subscriptions',
+    table: 'users' | 'subscriptions',
     primaryQuery: string | null,
     fallbackQuery: string | null
   ) => {
@@ -3833,13 +3935,12 @@ export async function fetchMultiKeyUserRecords(params: {
     limit: 10,
   });
 
-  const [usersRes, clientUsersRes, subsRes] = await Promise.all([
+  const [usersRes, subsRes] = await Promise.all([
     safeTableFetch('users', userQuery, minimalUserFallback),
-    safeTableFetch('client_users', userQuery, minimalUserFallback),
     safeTableFetch('subscriptions', subQueryFull, minimalSubFallback),
   ]);
 
-  return { usersRes, clientUsersRes, subsRes };
+  return { usersRes, subsRes };
 }
 
 /**
@@ -3922,10 +4023,45 @@ export async function upsertClientSubscriptionOrder(params: {
     ...(resolvedReceiptUrl ? { receipt_url: resolvedReceiptUrl } : {}),
     ...(supportsReceiptBase64 && params.receiptBase64 ? { receipt_base64: params.receiptBase64 } : {}),
     status: 'PENDING',
+    payment_status: 'PENDING',
     last_updated: now,
     updated_at: nowIso,
   };
 
+  // 1. Insert dedicated PENDING row into payment_requests so Admin Panel & Autobot pick it up cleanly
+  const paymentRequestPayload: Record<string, any> = {
+    device_id: cleanDev,
+    user_id: cleanDev,
+    user_name: params.userName || 'Client',
+    name: params.userName || 'Client',
+    phone: cleanPhone,
+    email: String(params.email || '').trim().toLowerCase(),
+    cnic: params.cnic || '',
+    package_name: params.packageName,
+    subscription_tier: params.subscriptionTier || 'MONTHLY',
+    amount: params.amount,
+    payment_method: params.paymentMethod,
+    tid: params.lastPaymentTid,
+    last_payment_tid: params.lastPaymentTid,
+    ...(resolvedReceiptUrl
+      ? { receipt_url: resolvedReceiptUrl, screenshot_url: resolvedReceiptUrl }
+      : {}),
+    ...(params.receiptBase64 ? { receipt_base64: params.receiptBase64 } : {}),
+    status: 'PENDING',
+    payment_status: 'PENDING',
+    created_at: nowIso,
+    updated_at: nowIso,
+  };
+
+  const prRes = await callSupabaseProxy({
+    table: 'payment_requests',
+    method: 'POST',
+    upsert: false,
+    payload: paymentRequestPayload,
+    timeoutMs: 12000,
+  });
+
+  // 2. Sync subscription row strictly as PENDING (NEVER set account_status='APPROVED' or is_activated=true)
   let subWriteRes: { ok: boolean; error?: string; status?: number };
   if (existingRow) {
     const patchQuery = existingRow.id
@@ -3955,25 +4091,44 @@ export async function upsertClientSubscriptionOrder(params: {
     });
   }
 
+  // 3. Patch users with ONLY payment_status: 'PENDING' and last_payment_tid
+  const cleanEmail = String(params.email || '').trim().toLowerCase();
+  const userTargetFilters: string[] = [];
   if (cleanDev && !cleanDev.startsWith('RESET_')) {
+    userTargetFilters.push(`device_id=eq.${encodeURIComponent(cleanDev)}`);
+  } else if (cleanEmail && cleanEmail.includes('@')) {
+    userTargetFilters.push(`email=ilike.${encodeURIComponent(cleanEmail)}`);
+  } else if (cleanPhone) {
+    userTargetFilters.push(`phone=eq.${encodeURIComponent(cleanPhone)}`);
+  }
+
+  if (userTargetFilters.length > 0) {
+    const userPendingPatch = {
+      payment_status: 'PENDING',
+      last_payment_tid: params.lastPaymentTid,
+      package_name: params.packageName,
+      last_cloud_sync: now,
+    };
     await callSupabaseProxy({
       table: 'users',
       method: 'PATCH',
-      query: `device_id=eq.${encodeURIComponent(cleanDev)}`,
-      payload: {
-        last_payment_tid: params.lastPaymentTid,
-        package_name: params.packageName,
-        last_cloud_sync: now,
-      },
+      query: userTargetFilters[0],
+      payload: userPendingPatch,
       timeoutMs: 8000,
-    }).catch(() => {});
+    }).catch(() => null);
   }
 
-  return subWriteRes;
+  if (prRes.ok || subWriteRes.ok) {
+    return {
+      ok: true,
+      status: prRes.ok ? prRes.status : subWriteRes.status,
+    };
+  }
+  return subWriteRes.error ? subWriteRes : prRes;
 }
 
 /**
- * Sync password hashes / plain credentials & OTP fields across users, client_users, and subscriptions
+ * Sync password hashes / plain credentials & OTP fields across users and subscriptions
  * so Admin Panel always sees up-to-date customer password & OTP status.
  */
 export async function syncUserPasswordAndOtpToCloud(params: {
@@ -4054,13 +4209,6 @@ export async function syncUserPasswordAndOtpToCloud(params: {
       timeoutMs: 7000,
     }),
     callSupabaseProxy({
-      table: 'client_users',
-      method: 'PATCH',
-      query: primaryQuery,
-      payload,
-      timeoutMs: 7000,
-    }),
-    callSupabaseProxy({
       table: 'subscriptions',
       method: 'PATCH',
       query: primaryQuery,
@@ -4071,7 +4219,7 @@ export async function syncUserPasswordAndOtpToCloud(params: {
 }
 
 /**
- * Immediately mark otp_verified = true & email_verified = true in Supabase 'users' and 'client_users'
+ * Immediately mark otp_verified = true & email_verified = true in Supabase 'users'
  * as soon as 6-digit Email OTP verification succeeds so Admin Panel updates OTP Pending -> Verified ✓.
  */
 export async function syncEmailOtpVerifiedStatus(params: {
@@ -4115,24 +4263,10 @@ export async function syncEmailOtpVerifiedStatus(params: {
       payload,
       timeoutMs: 7000,
     }),
-    callSupabaseProxy({
-      table: 'client_users',
-      method: 'PATCH',
-      query: primaryQuery,
-      payload,
-      timeoutMs: 7000,
-    }),
     ...(emailQuery
       ? [
           callSupabaseProxy({
             table: 'users',
-            method: 'PATCH',
-            query: emailQuery,
-            payload,
-            timeoutMs: 7000,
-          }),
-          callSupabaseProxy({
-            table: 'client_users',
             method: 'PATCH',
             query: emailQuery,
             payload,
@@ -4144,7 +4278,7 @@ export async function syncEmailOtpVerifiedStatus(params: {
 }
 
 /**
- * Soft-delete client account on Supabase ('users', 'client_users', 'subscriptions') so Admin Panel
+ * Soft-delete client account on Supabase ('users' & 'subscriptions') so Admin Panel
  * permanently keeps full user telemetry, KYC & trial history, while signing the client out cleanly.
  * Never deletes device fingerprint keys so Anti-Trial-Abuse stays active on repeat signups.
  */
@@ -4192,9 +4326,8 @@ export async function deleteClientAccountInSupabase(params: {
   };
 
   try {
-    const tables: { name: 'users' | 'client_users' | 'subscriptions'; payload: Record<string, any> }[] = [
+    const tables: { name: 'users' | 'subscriptions'; payload: Record<string, any> }[] = [
       { name: 'users', payload: userSoftDeletePayload },
-      { name: 'client_users', payload: userSoftDeletePayload },
       { name: 'subscriptions', payload: subSoftDeletePayload },
     ];
     const ops: Promise<any>[] = [];
@@ -4238,28 +4371,24 @@ export async function deleteClientAccountInSupabase(params: {
 
 /**
  * Reliably bind activeDeviceId, active_session_token, and clear force_logout_at / forced_logout_at / force_password_reset
- * across users, client_users, and subscriptions (including duplicate rows by email/phone and 409 unique-device_id recovery).
+ * across users and subscriptions (including duplicate rows by email/phone and 409 unique-device_id recovery).
  */
 export async function bindAccountSessionAcrossTables(params: {
   targetDeviceId: string;
   sessionToken: string;
   matchedUser?: any | null;
-  matchedClientUser?: any | null;
   matchedSub?: any | null;
   email?: string;
   phone?: string;
   userFilter?: string;
-  clientUserFilter?: string;
   subFilter?: string;
   userPatchPayload: Record<string, any>;
-  clientUserPatchPayload: Record<string, any>;
   subPatchPayload: Record<string, any>;
   createUserPayload?: Record<string, any> | null;
   rebindDeviceId: boolean;
 }): Promise<{
   resolvedDeviceId: string;
   usersWriteOk: boolean;
-  clientUsersWriteOk: boolean;
   rlsError?: string;
 }> {
   let boundDeviceId = String(params.targetDeviceId || '').trim() || getOrCreateClientDeviceId();
@@ -4278,7 +4407,7 @@ export async function bindAccountSessionAcrossTables(params: {
   };
 
   const patchWith409Recovery = async (
-    table: 'users' | 'client_users' | 'subscriptions',
+    table: 'users' | 'subscriptions',
     query: string,
     payload: Record<string, any>,
     includeDeviceId: boolean
@@ -4347,13 +4476,8 @@ export async function bindAccountSessionAcrossTables(params: {
     status: 200,
     updatedCount: 0,
   };
-  let cuRes: { ok: boolean; status: number; updatedCount: number; error?: string } = {
-    ok: true,
-    status: 200,
-    updatedCount: 0,
-  };
 
-  // 1) Primary row PATCH / upsert on users, client_users, subscriptions
+  // 1) Primary row PATCH / upsert on users & subscriptions
   if (params.matchedUser && params.userFilter) {
     usersRes = await patchWith409Recovery(
       'users',
@@ -4412,59 +4536,22 @@ export async function bindAccountSessionAcrossTables(params: {
     }
   }
 
-  // Now boundDeviceId is finalized (in case 409 triggered rotation) — update client_users and subscriptions with the SAME boundDeviceId
-  const [cuOutcome, subOutcome] = await Promise.all([
-    params.clientUserFilter
-      ? (async () => {
-          const r1 = await patchWith409Recovery(
-            'client_users',
-            params.clientUserFilter!,
-            { ...params.clientUserPatchPayload, ...clearFlagsPayload },
-            params.rebindDeviceId
-          );
-          if (r1.ok && r1.updatedCount === 0 && sweepFilter && sweepFilter !== params.clientUserFilter) {
-            return patchWith409Recovery(
-              'client_users',
-              sweepFilter,
-              { ...params.clientUserPatchPayload, ...clearFlagsPayload },
-              params.rebindDeviceId
-            );
-          }
-          return r1;
-        })()
-      : Promise.resolve({ ok: true, status: 200, updatedCount: 0 }),
-    params.subFilter
-      ? (async () => {
-          const r1 = await patchWith409Recovery(
-            'subscriptions',
-            params.subFilter!,
-            { ...params.subPatchPayload, ...subClearFlags },
-            params.rebindDeviceId
-          );
-          if (r1.ok && r1.updatedCount === 0 && sweepFilter && sweepFilter !== params.subFilter) {
-            return patchWith409Recovery(
-              'subscriptions',
-              sweepFilter,
-              { ...params.subPatchPayload, ...subClearFlags },
-              params.rebindDeviceId
-            );
-          }
-          return r1;
-        })()
-      : Promise.resolve({ ok: true, status: 200, updatedCount: 0 }),
-  ]);
-  cuRes = cuOutcome;
-  void subOutcome;
-
-  // If boundDeviceId changed during client_users 409 recovery, re-sync users.device_id to match
-  if (params.rebindDeviceId && params.matchedUser && params.userFilter && usersRes.ok) {
-    callSupabaseProxy({
-      table: 'users',
-      method: 'PATCH',
-      query: params.userFilter,
-      payload: { device_id: boundDeviceId, user_id: boundDeviceId },
-      timeoutMs: 5000,
-    }).catch(() => {});
+  // Update subscriptions with the finalized boundDeviceId
+  if (params.subFilter) {
+    const r1 = await patchWith409Recovery(
+      'subscriptions',
+      params.subFilter,
+      { ...params.subPatchPayload, ...subClearFlags },
+      params.rebindDeviceId
+    );
+    if (r1.ok && r1.updatedCount === 0 && sweepFilter && sweepFilter !== params.subFilter) {
+      await patchWith409Recovery(
+        'subscriptions',
+        sweepFilter,
+        { ...params.subPatchPayload, ...subClearFlags },
+        params.rebindDeviceId
+      );
+    }
   }
 
   // 2) Sweep any duplicate rows for the same email/phone that might still hold RESET_ or force_logout_at or RESET_OTP: token
@@ -4477,16 +4564,6 @@ export async function bindAccountSessionAcrossTables(params: {
         payload: {
           device_id: boundDeviceId,
           user_id: boundDeviceId,
-          ...clearFlagsPayload,
-        },
-        timeoutMs: 6000,
-      }).catch(() => null),
-      callSupabaseProxy({
-        table: 'client_users',
-        method: 'PATCH',
-        query: `${sweepFilter}&device_id=like.RESET_%25`,
-        payload: {
-          device_id: boundDeviceId,
           ...clearFlagsPayload,
         },
         timeoutMs: 6000,
@@ -4510,13 +4587,6 @@ export async function bindAccountSessionAcrossTables(params: {
         timeoutMs: 6000,
       }).catch(() => null),
       callSupabaseProxy({
-        table: 'client_users',
-        method: 'PATCH',
-        query: sweepFilter,
-        payload: clearFlagsPayload,
-        timeoutMs: 6000,
-      }).catch(() => null),
-      callSupabaseProxy({
         table: 'subscriptions',
         method: 'PATCH',
         query: sweepFilter,
@@ -4527,17 +4597,13 @@ export async function bindAccountSessionAcrossTables(params: {
   }
 
   const rlsError =
-    (params.matchedUser && !usersRes.ok && (usersRes.status === 401 || usersRes.status === 403)
+    params.matchedUser && !usersRes.ok && (usersRes.status === 401 || usersRes.status === 403)
       ? usersRes.error || `Supabase users PATCH denied (${usersRes.status})`
-      : undefined) ||
-    (params.matchedClientUser && !cuRes.ok && (cuRes.status === 401 || cuRes.status === 403)
-      ? cuRes.error || `Supabase client_users PATCH denied (${cuRes.status})`
-      : undefined);
+      : undefined;
 
   return {
     resolvedDeviceId: boundDeviceId,
     usersWriteOk: usersRes.ok,
-    clientUsersWriteOk: cuRes.ok,
     rlsError,
   };
 }

@@ -97,6 +97,7 @@ import {
   getClientPublicIpAddress,
   getOrCreateClientDeviceId,
   getOrCreateDeviceMacFingerprint,
+  hasUserPasswordSet,
   isManualLoggedOut,
   isOwnerIdentity,
   isSessionInactiveExpired,
@@ -105,7 +106,9 @@ import {
   loadAuthSession,
   loadCachedMasterEngineConfig,
   markUserOfflineInSupabase,
+  normalizeExpiryEpochMs,
   performCleanSupabaseAndStorageSignOut,
+  releaseDeviceLockOnExplicitLogout,
   requestAndSaveGpsLocation,
   sanitizeImageUrl,
   saveActiveSessionToken,
@@ -1151,11 +1154,10 @@ export default function App() {
           fetchSupabaseServerTimeMs(),
         ]);
 
-        const { usersRes, clientUsersRes, subsRes } = multiKeyRes;
+        const { usersRes, subsRes } = multiKeyRes;
 
         // Offline / unreachable network guard: NEVER overwrite cached access, offers, packages, or rates when offline!
-        const anyCloudSuccess =
-          cfgRes.ok || usersRes.ok || subsRes.ok || clientUsersRes.ok;
+        const anyCloudSuccess = cfgRes.ok || usersRes.ok || subsRes.ok;
         if (!anyCloudSuccess) {
           if (!silent) {
             triggerGlobalToast('📴 Offline / Cloud unreachable — Using saved device data.');
@@ -1695,7 +1697,6 @@ export default function App() {
 
       // 6. Live Admin Access Control (Block Account/Device/IP/MAC/CNIC/Email, Remote force_logout_at & RESET_, VIP, Trial/Subscription Expiry)
       const usersList = Array.isArray(usersRes.data) ? usersRes.data : [];
-      const clientUsersList = Array.isArray(clientUsersRes.data) ? clientUsersRes.data : [];
       const subsList = Array.isArray(subsRes.data) ? subsRes.data : [];
       const clientMacAddress = getOrCreateDeviceMacFingerprint();
 
@@ -1705,13 +1706,12 @@ export default function App() {
         clientIpAddress,
         clientMacAddress,
         usersList,
-        clientUsersList,
         subsList,
         masterCfg: globalCfg,
         serverNowMs,
       });
 
-      // Also compute per-user locked_tabs from users / client_users / subscriptions / userAccessControl (without Owner VIP bypass)
+      // Also compute per-user locked_tabs from users / subscriptions / userAccessControl (without Owner VIP bypass)
       const userLevelLockedTabs = normalizeLockedTabsMap(
         evaluated.matchedSub?.locked_tabs,
         evaluated.matchedSub?.lockedTabs,
@@ -1719,12 +1719,8 @@ export default function App() {
         evaluated.matchedUac?.lockedTabs,
         evaluated.matchedUser?.locked_tabs,
         evaluated.matchedUser?.lockedTabs,
-        evaluated.matchedClientUser?.locked_tabs,
-        evaluated.matchedClientUser?.lockedTabs,
         evaluated.matchedUser?.layout_config?.lockedTabs,
-        evaluated.matchedUser?.layout_config?.locked_tabs,
-        evaluated.matchedClientUser?.layout_config?.lockedTabs,
-        evaluated.matchedClientUser?.layout_config?.locked_tabs
+        evaluated.matchedUser?.layout_config?.locked_tabs
       );
       try {
         localStorage.setItem(USER_LOCKED_TABS_KEY, JSON.stringify(userLevelLockedTabs));
@@ -1740,9 +1736,6 @@ export default function App() {
           : false) || Date.now() < loginGracePeriodUntilRef.current;
 
       const rawCloudUserToken = String(evaluated.matchedUser?.active_session_token || '').trim();
-      const rawCloudClientToken = String(
-        evaluated.matchedClientUser?.active_session_token || ''
-      ).trim();
       const localSessionToken = String(
         activeSession?.activeSessionToken || loadActiveSessionToken() || ''
       ).trim();
@@ -1755,7 +1748,7 @@ export default function App() {
         return `device_id=eq.${encodeURIComponent(activeSession?.deviceId || clientDeviceId)}`;
       };
 
-      // Single-Device Session Mismatch: agar users/client_users mein active_session_token khali, RESET_OTP:*, ya single-table desync ho to local token cloud par save kar do
+      // Single-Device Session Mismatch: agar users mein active_session_token khali ya RESET_OTP:* ho to local token cloud par save kar do
       if (localSessionToken && !evaluated.sessionConflict) {
         const targetDevId = activeSession?.deviceId || clientDeviceId;
         const canRebindSecondaryDev =
@@ -1787,34 +1780,6 @@ export default function App() {
             table: 'users',
             method: 'PATCH',
             query: buildHealFilter(evaluated.matchedUser),
-            payload: healPayload,
-            timeoutMs: 6000,
-          }).catch(() => null);
-        }
-
-        if (
-          evaluated.matchedClientUser &&
-          (!rawCloudClientToken ||
-            rawCloudClientToken.startsWith('RESET_') ||
-            (rawCloudClientToken !== localSessionToken && !isRecentLogin))
-        ) {
-          const healPayload: Record<string, any> = {
-            active_session_token: localSessionToken,
-            ...(canRebindSecondaryDev
-              ? {
-                  force_logout_at: null,
-                  forced_logout_at: null,
-                  force_password_reset: false,
-                  ...(String(evaluated.matchedClientUser.device_id || '').startsWith('RESET_')
-                    ? { device_id: targetDevId }
-                    : {}),
-                }
-              : {}),
-          };
-          callSupabaseProxy({
-            table: 'client_users',
-            method: 'PATCH',
-            query: buildHealFilter(evaluated.matchedClientUser),
             payload: healPayload,
             timeoutMs: 6000,
           }).catch(() => null);
@@ -1925,13 +1890,21 @@ export default function App() {
         ? 0
         : evaluated.expiresAt !== null
         ? evaluated.expiresAt
-        : activeSession?.trialExpiresAt;
+        : activeSession?.trialExpiresAt
+        ? normalizeExpiryEpochMs(activeSession.trialExpiresAt) || activeSession.trialExpiresAt
+        : undefined;
       const nextUserId = String(
         evaluated.matchedUser?.id ||
-          evaluated.matchedClientUser?.id ||
           activeSession?.userId ||
           activeSession?.deviceId ||
           ''
+      );
+      const cloudPwHash = String(evaluated.matchedUser?.password_hash || '').trim();
+      const cloudPlainPw = String(
+        evaluated.matchedUser?.plain_password || evaluated.matchedUser?.password || ''
+      ).trim();
+      const nextHasPassword = Boolean(
+        hasUserPasswordSet(evaluated.matchedUser) || hasUserPasswordSet(activeSession)
       );
 
       if (
@@ -1942,6 +1915,9 @@ export default function App() {
           activeSession.packagePlan !== nextPackagePlan ||
           activeSession.isBlocked !== nextIsBlocked ||
           activeSession.trialExpiresAt !== nextExpiresAt ||
+          Boolean(activeSession.hasPassword) !== nextHasPassword ||
+          (cloudPwHash && activeSession.password_hash !== cloudPwHash) ||
+          (cloudPlainPw && activeSession.plain_password !== cloudPlainPw) ||
           (nextUserId && activeSession.userId !== nextUserId))
       ) {
         const syncedSess: ClientAuthSession = {
@@ -1953,6 +1929,9 @@ export default function App() {
           packagePlan: nextPackagePlan,
           isBlocked: nextIsBlocked,
           trialExpiresAt: nextExpiresAt,
+          hasPassword: nextHasPassword,
+          ...(cloudPwHash ? { password_hash: cloudPwHash } : {}),
+          ...(cloudPlainPw ? { password: cloudPlainPw, plain_password: cloudPlainPw } : {}),
         };
         saveAuthSession(syncedSess);
         setAuthSession(syncedSess);
@@ -1993,7 +1972,7 @@ export default function App() {
       await loadSupportRequests(globalCfg, activeSession);
       markInitialSyncCompletedForDevice(activeSession?.deviceId || clientDeviceId);
 
-      // Keep Public IP (ip_address / last_ip) & Hardware Fingerprint (mac_address) synced across users, client_users & subscriptions (throttled)
+      // Keep Public IP (ip_address / last_ip) & Hardware Fingerprint (mac_address) synced across users & subscriptions (throttled)
       const nowMs = Date.now();
       const telemetryThrottled = nowMs - lastTelemetrySyncAtRef.current < 60_000;
       if (
@@ -2009,13 +1988,10 @@ export default function App() {
           (clientIpAddress &&
             (evaluated.matchedUser?.ip_address !== clientIpAddress ||
               evaluated.matchedUser?.last_ip !== clientIpAddress ||
-              evaluated.matchedClientUser?.ip_address !== clientIpAddress ||
-              evaluated.matchedClientUser?.last_ip !== clientIpAddress ||
               evaluated.matchedSub?.ip_address !== clientIpAddress ||
               evaluated.matchedSub?.last_ip !== clientIpAddress)) ||
           (clientMacAddress &&
             (evaluated.matchedUser?.mac_address !== clientMacAddress ||
-              evaluated.matchedClientUser?.mac_address !== clientMacAddress ||
               evaluated.matchedSub?.mac_address !== clientMacAddress))
         );
 
@@ -2163,21 +2139,13 @@ export default function App() {
       });
       if (!scopedTokenQuery) return true;
 
-      const [usersRes, clientUsersRes] = await Promise.all([
-        callSupabaseProxy({
-          table: 'users',
-          method: 'GET',
-          query: scopedTokenQuery,
-          timeoutMs: 6000,
-        }),
-        callSupabaseProxy({
-          table: 'client_users',
-          method: 'GET',
-          query: scopedTokenQuery,
-          timeoutMs: 6000,
-        }),
-      ]);
-      if (!usersRes.ok && !clientUsersRes.ok) return true;
+      const usersRes = await callSupabaseProxy({
+        table: 'users',
+        method: 'GET',
+        query: scopedTokenQuery,
+        timeoutMs: 6000,
+      });
+      if (!usersRes.ok) return true;
 
       const masterCfgCached = loadCachedMasterEngineConfig();
       const isOwner = isOwnerIdentity({
@@ -2190,7 +2158,6 @@ export default function App() {
         session: activeSess,
         clientDeviceId: activeSess.deviceId || clientDeviceId,
         usersList: Array.isArray(usersRes.data) ? usersRes.data : [],
-        clientUsersList: Array.isArray(clientUsersRes.data) ? clientUsersRes.data : [],
         subsList: [],
         masterCfg: masterCfgCached,
       });
@@ -2245,7 +2212,6 @@ export default function App() {
       }
 
       const rawUserToken = String(evalRes.matchedUser?.active_session_token || '').trim();
-      const rawClientToken = String(evalRes.matchedClientUser?.active_session_token || '').trim();
 
       const buildVerifyHealFilter = (row: any) => {
         if (row?.id) return `id=eq.${encodeURIComponent(String(row.id))}`;
@@ -2255,7 +2221,7 @@ export default function App() {
         return `device_id=eq.${encodeURIComponent(activeSess.deviceId || clientDeviceId)}`;
       };
 
-      // Single-Device Session Mismatch: agar users ya client_users par active_session_token khali/RESET_OTP ya single-table desync ho to local token ko cloud par save kar do
+      // Single-Device Session Mismatch: agar users par active_session_token khali ya RESET_OTP ho to local token ko cloud par save kar do
       if (localToken && !evalRes.sessionConflict) {
         const targetDevId = activeSess.deviceId || clientDeviceId;
         const canRebindSecondaryDev =
@@ -2277,30 +2243,6 @@ export default function App() {
                     forced_logout_at: null,
                     ...(String(evalRes.matchedUser.device_id || '').startsWith('RESET_')
                       ? { device_id: targetDevId, user_id: targetDevId }
-                      : {}),
-                  }
-                : {}),
-            },
-            timeoutMs: 5000,
-          }).catch(() => null);
-        }
-
-        if (
-          evalRes.matchedClientUser &&
-          (!rawClientToken || rawClientToken.startsWith('RESET_') || rawClientToken !== localToken)
-        ) {
-          callSupabaseProxy({
-            table: 'client_users',
-            method: 'PATCH',
-            query: buildVerifyHealFilter(evalRes.matchedClientUser),
-            payload: {
-              active_session_token: localToken,
-              ...(canRebindSecondaryDev
-                ? {
-                    force_logout_at: null,
-                    forced_logout_at: null,
-                    ...(String(evalRes.matchedClientUser.device_id || '').startsWith('RESET_')
-                      ? { device_id: targetDevId }
                       : {}),
                   }
                 : {}),
@@ -2662,33 +2604,18 @@ export default function App() {
 
     const cleanDev = String(updatedSession.deviceId || '').trim();
     if (cleanDev && !cleanDev.startsWith('RESET_')) {
-      await Promise.allSettled([
-        callSupabaseProxy({
-          table: 'client_users',
-          method: 'PATCH',
-          query: `device_id=eq.${encodeURIComponent(cleanDev)}`,
-          payload: {
-            company_name: updatedSession.companyName || companyName,
-            shop_address: updatedSession.shopAddress || companyAddress,
-            ...(profilePatch.companyNtn !== undefined ? { ntn: profilePatch.companyNtn } : {}),
-            ...cnicFields,
-            last_seen: new Date().toISOString(),
-          },
-          timeoutMs: 6000,
-        }),
-        callSupabaseProxy({
-          table: 'subscriptions',
-          method: 'PATCH',
-          query: `device_id=eq.${encodeURIComponent(cleanDev)}`,
-          payload: {
-            company_name: updatedSession.companyName || companyName,
-            shop_address: updatedSession.shopAddress || companyAddress,
-            ...cnicFields,
-            updated_at: new Date().toISOString(),
-          },
-          timeoutMs: 6000,
-        }),
-      ]);
+      await callSupabaseProxy({
+        table: 'subscriptions',
+        method: 'PATCH',
+        query: `device_id=eq.${encodeURIComponent(cleanDev)}`,
+        payload: {
+          company_name: updatedSession.companyName || companyName,
+          shop_address: updatedSession.shopAddress || companyAddress,
+          ...cnicFields,
+          updated_at: new Date().toISOString(),
+        },
+        timeoutMs: 6000,
+      }).catch(() => null);
     }
   };
 
@@ -2772,8 +2699,15 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    const prevSession = authSession;
     syncedUserIdRef.current = '';
-    markUserOfflineInSupabase(clientDeviceId);
+    loginGracePeriodUntilRef.current = 0;
+    await releaseDeviceLockOnExplicitLogout({
+      deviceId: prevSession?.deviceId || clientDeviceId,
+      userId: prevSession?.userId,
+      email: prevSession?.email,
+      phone: prevSession?.phone,
+    });
     clearLastActiveAtMs();
     clearInitialSyncCompletedFlag();
     try {
@@ -3435,15 +3369,6 @@ export default function App() {
         .on(
           'postgres_changes',
           { event: '*', schema: 'public', table: 'users' },
-          (payload) => {
-            if (matchesCurrentUserPayload(payload) && hasMeaningfulUserChange(payload)) {
-              triggerDebouncedSync(600);
-            }
-          }
-        )
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'client_users' },
           (payload) => {
             if (matchesCurrentUserPayload(payload) && hasMeaningfulUserChange(payload)) {
               triggerDebouncedSync(600);
@@ -4608,6 +4533,10 @@ export default function App() {
           isSyncingCloud={isSyncingCloud}
           cloudAccessInfo={cloudAccessInfo}
           authSession={authSession}
+          onUpdateAuthSession={(updated) => {
+            saveAuthSession(updated);
+            setAuthSession(updated);
+          }}
           onLogout={handleLogout}
           onAccountDeletedLogout={handleAccountDeletedLogout}
           onSyncFromSupabase={syncFromSupabase}

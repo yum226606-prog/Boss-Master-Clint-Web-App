@@ -194,6 +194,24 @@ export const canvasToPdfBlob = (sourceCanvas: HTMLCanvasElement, bgFill = '#0D11
   return buildPdfFromJpegPages(pages);
 };
 
+/**
+ * Converts an ordered array of A4 HTMLCanvasElements into a multi-page %PDF-1.4 Blob
+ * without slicing mid-row.
+ */
+export const canvasesToPdfBlob = (canvases: HTMLCanvasElement[]): Blob => {
+  const pages: PdfPageImage[] = [];
+  for (const pageCanvas of canvases) {
+    if (!pageCanvas) continue;
+    const jpegDataUrl = pageCanvas.toDataURL('image/jpeg', 0.92);
+    pages.push({
+      jpegBytes: dataUrlToJpegBytes(jpegDataUrl),
+      widthPx: pageCanvas.width,
+      heightPx: pageCanvas.height,
+    });
+  }
+  return buildPdfFromJpegPages(pages);
+};
+
 export const downloadBlobFile = (blob: Blob, filename: string): void => {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -284,12 +302,20 @@ export const shareOrDownloadFile = async ({
 };
 
 /**
- * Generates strict single-page A4 Portrait print HTML so documents never split onto 2 pages.
+ * Generates strict multi-page A4 Portrait print HTML so each canvas prints cleanly on its own A4 sheet.
  */
-export const buildSinglePageA4PrintHtml = (imageDataUrl: string, title: string): string => {
+export const buildMultiPageA4PrintHtml = (imageDataUrls: string[], title: string): string => {
   const safeTitle = String(title || 'Boss Aluminium & Glass')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
+  const validUrls = imageDataUrls.filter(Boolean);
+  const pagesHtml = validUrls
+    .map(
+      (url, idx) =>
+        `<div class="a4-page"><img src="${url}" alt="${safeTitle} - Page ${idx + 1}" /></div>`
+    )
+    .join('\n');
+
   return `<!doctype html>
 <html>
 <head>
@@ -302,40 +328,64 @@ export const buildSinglePageA4PrintHtml = (imageDataUrl: string, title: string):
     margin: 0;
     padding: 0;
     width: 100%;
-    height: 100%;
-    background: #fff;
-    overflow: hidden;
+    background: #0D1118;
+  }
+  .a4-page {
+    width: 210mm;
+    height: 297mm;
+    margin: 0 auto;
+    padding: 0;
+    background: #0D1118;
     display: flex;
     align-items: center;
     justify-content: center;
-  }
-  img {
-    max-width: 210mm;
-    max-height: 296mm;
-    width: auto;
-    height: auto;
-    object-fit: contain;
-    display: block;
-    margin: 0 auto;
+    overflow: hidden;
     page-break-inside: avoid;
     break-inside: avoid;
-    page-break-after: avoid;
+    page-break-after: always;
+    break-after: page;
+  }
+  .a4-page:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+  .a4-page img {
+    width: 100%;
+    height: 100%;
+    max-width: 210mm;
+    max-height: 297mm;
+    object-fit: contain;
+    display: block;
   }
 </style>
 </head>
 <body>
-  <img src="${imageDataUrl}" alt="${safeTitle}" />
+  ${pagesHtml}
 </body>
 </html>`;
 };
 
 /**
- * Triggers a clean single-page A4 print dialog via a dedicated hidden iframe containing the exact rendered A4 image.
+ * Generates strict single-page A4 Portrait print HTML so single-page documents never split onto 2 pages.
+ */
+export const buildSinglePageA4PrintHtml = (imageDataUrl: string, title: string): string =>
+  buildMultiPageA4PrintHtml([imageDataUrl], title);
+
+/**
+ * Triggers a clean single- or multi-page A4 print dialog via a dedicated hidden iframe.
  * Returns true if the browser actually opened the print dialog (`beforeprint` fired), false otherwise.
  */
-export const triggerIframePrint = (imageDataUrl: string, title: string): Promise<boolean> =>
+export const triggerIframePrint = (
+  imageDataUrlOrPages: string | string[],
+  title: string
+): Promise<boolean> =>
   new Promise((resolve) => {
-    if (typeof document === 'undefined' || !imageDataUrl) {
+    const pages = Array.isArray(imageDataUrlOrPages)
+      ? imageDataUrlOrPages.filter(Boolean)
+      : imageDataUrlOrPages
+      ? [imageDataUrlOrPages]
+      : [];
+    if (typeof document === 'undefined' || pages.length === 0) {
       resolve(false);
       return;
     }
@@ -384,7 +434,7 @@ export const triggerIframePrint = (imageDataUrl: string, title: string): Promise
       }, 350);
     };
 
-    iframe.srcdoc = buildSinglePageA4PrintHtml(imageDataUrl, title);
+    iframe.srcdoc = buildMultiPageA4PrintHtml(pages, title);
 
     document.body.appendChild(iframe);
     setTimeout(() => cleanup(false), 3000);
@@ -393,18 +443,23 @@ export const triggerIframePrint = (imageDataUrl: string, title: string): Promise
 /**
  * Executes real OS Print dialog from the Chrome-Style Print Preview modal:
  * - Android APK: uses @bcyesil/capacitor-plugin-printer native Android PrintManager dialog.
- * - Windows .exe / Web: uses dedicated single-page A4 hidden iframe print, falling back to window.print().
+ * - Windows .exe / Web: uses dedicated A4 hidden iframe print, falling back to window.print().
  */
 export const triggerNativeOrIframePrint = async (
-  imageDataUrl: string,
+  imageDataUrlOrPages: string | string[],
   title: string
 ): Promise<'printed' | 'fallback_needed'> => {
-  if (!imageDataUrl) return 'fallback_needed';
+  const pages = Array.isArray(imageDataUrlOrPages)
+    ? imageDataUrlOrPages.filter(Boolean)
+    : imageDataUrlOrPages
+    ? [imageDataUrlOrPages]
+    : [];
+  if (pages.length === 0) return 'fallback_needed';
 
   if (Capacitor.isNativePlatform()) {
     try {
       await Printer.print({
-        content: buildSinglePageA4PrintHtml(imageDataUrl, title),
+        content: buildMultiPageA4PrintHtml(pages, title),
         name: title || 'BOSS Quotation',
         orientation: 'portrait',
       });
@@ -414,7 +469,7 @@ export const triggerNativeOrIframePrint = async (
     }
   }
 
-  const iframePrinted = await triggerIframePrint(imageDataUrl, title);
+  const iframePrinted = await triggerIframePrint(pages, title);
   if (iframePrinted) {
     return 'printed';
   }

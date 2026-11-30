@@ -61,6 +61,7 @@ import {
   getOrCreateDeviceMacFingerprint,
   getPakPhoneVariants,
   hashPasswordSha256,
+  hasUserPasswordSet,
   isManualLoggedOut,
   isOwnerIdentity,
   isValidImageSrc,
@@ -71,7 +72,7 @@ import {
   normalizePhoneDigits,
   parseTimestampMs,
   performCleanSupabaseAndStorageSignOut,
-  queryUsersAndClientUsersByOrFilter,
+  queryUsersByOrFilter,
   requestMandatoryGpsLocation,
   resolveUserRole,
   sanitizeImageUrl,
@@ -308,7 +309,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
     serverNowMs: number;
     existingMatch?: {
       matchedUser: any;
-      matchedClientUser: any;
       matchedSub: any;
       matchedUac: any;
     } | null;
@@ -381,13 +381,11 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
   const [fpResendCooldownSec, setFpResendCooldownSec] = useState<number>(0);
   const [fpMatchedAccount, setFpMatchedAccount] = useState<{
     matchedUser: any | null;
-    matchedClientUser: any | null;
     email: string;
     phone: string;
     name: string;
     deviceId: string;
     userFilter: string;
-    clientUserFilter: string;
   } | null>(null);
   const isForgotPasswordInProgressRef = useRef(false);
 
@@ -461,11 +459,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
   // Shared helper: Log user directly into an existing matched record (NO new account, NO new free trial, trial_used = true)
   const loginIntoMatchedExistingRecord = async (params: {
     matchedUser: any | null;
-    matchedClientUser?: any | null;
     matchedSub: any | null;
     matchedUac: any | null;
     usersList: any[];
-    clientUsersList?: any[];
     subsList: any[];
     masterCfg: Record<string, any>;
     publicIp: string;
@@ -481,11 +477,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
   }): Promise<boolean> => {
     const {
       matchedUser,
-      matchedClientUser = null,
       matchedSub,
       matchedUac,
       usersList,
-      clientUsersList = [],
       subsList,
       masterCfg,
       publicIp,
@@ -506,7 +500,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
     const resolvedEmail = String(
       matchedUser?.email ||
-        matchedClientUser?.email ||
         matchedSub?.email ||
         matchedUac?.email ||
         fallbackEmail
@@ -515,21 +508,18 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       .toLowerCase();
     const resolvedPhone = String(
       matchedUser?.phone ||
-        matchedClientUser?.phone ||
         matchedSub?.phone ||
         matchedUac?.phone ||
         fallbackPhone
     ).trim();
     const resolvedCnic = String(
       matchedUser?.cnic ||
-        matchedClientUser?.cnic ||
         matchedSub?.cnic ||
         matchedUac?.cnic ||
         fallbackCnic
     ).trim();
     const resolvedName = String(
       matchedUser?.name ||
-        matchedClientUser?.name ||
         matchedSub?.user_name ||
         matchedUac?.name ||
         fallbackName
@@ -540,7 +530,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       phone: resolvedPhone,
       cnic: resolvedCnic,
       matchedUser,
-      matchedClientUser,
       matchedSub,
       matchedUac,
       masterCfg,
@@ -549,7 +538,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
     const devCandidates = [
       matchedUser?.device_id,
-      matchedClientUser?.device_id,
       matchedSub?.device_id,
       matchedUac?.device_id,
       matchedUac?.deviceId,
@@ -557,12 +545,22 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       .map((d) => String(d || '').trim())
       .filter((d) => Boolean(d) && d.toLowerCase() !== 'null' && d.toLowerCase() !== 'undefined');
     const resetDevId = devCandidates.find((d) => d.startsWith('RESET_')) || '';
-    const existingMatchedRows = [matchedUser, matchedClientUser, matchedSub, matchedUac].filter(Boolean);
+    const existingMatchedRows = [matchedUser, matchedSub, matchedUac].filter(Boolean);
+    const primaryAuthRows = [matchedUser].filter(Boolean);
+    const cloudActiveSessToken = String(matchedUser?.active_session_token || '').trim();
+    const hasResetPrefixRow = [matchedUser, matchedSub].some((r) =>
+      String(r?.device_id || r?.deviceId || '').trim().startsWith('RESET_')
+    );
+    const isPrimaryUnbound =
+      primaryAuthRows.length > 0
+        ? primaryAuthRows.every(isRowDeviceResetOrEmpty) ||
+          (Boolean(matchedUser) &&
+            isRowDeviceResetOrEmpty(matchedUser) &&
+            (!cloudActiveSessToken || cloudActiveSessToken.startsWith('RESET_')))
+        : existingMatchedRows.length === 0 || existingMatchedRows.every(isRowDeviceResetOrEmpty);
     const allowMultiAccount = isOwner || checkIsMultiAccountAllowed(existingMatchedRows);
     const isUnboundOrReset =
-      Boolean(resetDevId) ||
-      devCandidates.length === 0 ||
-      existingMatchedRows.some(isRowDeviceResetOrEmpty);
+      Boolean(resetDevId) || hasResetPrefixRow || devCandidates.length === 0 || isPrimaryUnbound;
     const cloudDevId = resetDevId || devCandidates[0] || '';
 
     const enforceLock =
@@ -590,10 +588,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       parseTimestampMs(matchedUser?.forced_logout_at),
       parseTimestampMs(matchedUser?.forcedLogoutAt),
       parseTimestampMs(matchedUser?.forceLogoutAt),
-      parseTimestampMs(matchedClientUser?.force_logout_at),
-      parseTimestampMs(matchedClientUser?.forced_logout_at),
-      parseTimestampMs(matchedClientUser?.forcedLogoutAt),
-      parseTimestampMs(matchedClientUser?.forceLogoutAt),
       parseTimestampMs(matchedSub?.force_logout_at),
       parseTimestampMs(matchedSub?.forced_logout_at),
       parseTimestampMs(matchedSub?.forcedLogoutAt),
@@ -615,14 +609,13 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       session: {
         verified: true,
         deviceId: effectiveDeviceId,
-        userId: String(matchedUser?.id || matchedClientUser?.id || effectiveDeviceId),
+        userId: String(matchedUser?.id || effectiveDeviceId),
         name: resolvedName,
         phone: resolvedPhone,
         email: resolvedEmail,
         cnic: resolvedCnic,
         shopAddress: String(
           matchedUser?.shop_address ||
-            matchedClientUser?.shop_address ||
             matchedUac?.shop_address ||
             fallbackAddress
         ),
@@ -634,7 +627,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       clientIpAddress: publicIp,
       clientMacAddress: macAddress,
       usersList,
-      clientUsersList,
       subsList,
       masterCfg,
       serverNowMs: now,
@@ -674,7 +666,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       : '';
 
     const userFilter = buildRowPatchFilter(matchedUser, fallbackIdentityFilter);
-    const clientUserFilter = buildRowPatchFilter(matchedClientUser, fallbackIdentityFilter || userFilter);
     const subFilter = buildRowPatchFilter(matchedSub, fallbackIdentityFilter || userFilter);
 
     const shouldRebindDevice = Boolean(isUnboundOrReset && (!isOwner || resetDevId || !cloudDevId));
@@ -721,36 +712,17 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       targetDeviceId: effectiveDeviceId,
       sessionToken,
       matchedUser,
-      matchedClientUser,
       matchedSub,
       email: resolvedEmail,
       phone: resolvedPhone,
       userFilter,
-      clientUserFilter,
       subFilter,
       userPatchPayload: telemetryPatch,
-      clientUserPatchPayload: {
-        active_session_token: sessionToken,
-        force_logout_at: null,
-        forced_logout_at: null,
-        force_password_reset: false,
-        is_online: true,
-        last_seen: nowIso,
-        last_cloud_sync: safeLoginNow,
-        ...networkTelemetry,
-        device_model: deviceModel,
-        fingerprint_enabled: true,
-      },
       subPatchPayload: subPatch,
       rebindDeviceId: shouldRebindDevice,
     });
 
-    if (
-      !isOwner &&
-      bindResult.rlsError &&
-      !bindResult.usersWriteOk &&
-      !bindResult.clientUsersWriteOk
-    ) {
+    if (!isOwner && bindResult.rlsError && !bindResult.usersWriteOk) {
       setErrorMsg(
         `Database update blocked (${bindResult.rlsError}). Supabase RLS UPDATE policy check karein.`
       );
@@ -767,8 +739,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         matchedSub?.trial_start_time,
         matchedUser?.trial_start,
         matchedUser?.trial_start_time,
-        matchedClientUser?.trial_start,
-        matchedClientUser?.trial_start_time,
         matchedUser?.registered_at_epoch_ms,
         matchedUser?.created_at,
         matchedSub?.created_at,
@@ -794,11 +764,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             matchedUser?.expiry_date,
             matchedUser?.expires_at,
             matchedUser?.trial_end,
-            matchedClientUser?.activated_until_ms,
-            matchedClientUser?.activated_until,
-            matchedClientUser?.subscription_expiry,
-            matchedClientUser?.expiry_date,
-            matchedClientUser?.expires_at,
             matchedUac?.subscription_expiry,
             matchedUac?.expiry_date,
             matchedUac?.subscriptionExpiresAt,
@@ -812,9 +777,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       deviceId: finalEffectiveDeviceId,
       userId: String(
         matchedUser?.id ||
-          matchedClientUser?.id ||
           matchedUser?.user_id ||
-          matchedClientUser?.user_id ||
           finalEffectiveDeviceId
       ),
       name: resolvedName,
@@ -823,13 +786,11 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       cnic: resolvedCnic,
       shopAddress: String(
         matchedUser?.shop_address ||
-          matchedClientUser?.shop_address ||
           matchedUac?.shop_address ||
           fallbackAddress
       ),
       companyName: String(
         matchedUser?.company_name ||
-          matchedClientUser?.company_name ||
           (isOwner ? 'BOSS ALUMINIUM & GLASS' : '')
       ),
       selfieUrl: sanitizeImageUrl(matchedUser?.selfie_url),
@@ -837,8 +798,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       cnicFrontUrl: sanitizeImageUrl(
         matchedUser?.cnic_front_url ||
           matchedUser?.cnic_front ||
-          matchedClientUser?.cnic_front_url ||
-          matchedClientUser?.cnic_front ||
           matchedSub?.cnic_front_url ||
           matchedSub?.cnic_front ||
           ''
@@ -846,8 +805,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       cnicBackUrl: sanitizeImageUrl(
         matchedUser?.cnic_back_url ||
           matchedUser?.cnic_back ||
-          matchedClientUser?.cnic_back_url ||
-          matchedClientUser?.cnic_back ||
           matchedSub?.cnic_back_url ||
           matchedSub?.cnic_back ||
           ''
@@ -863,6 +820,24 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         : trialStart + getTrialDurationMs(masterCfg),
       activeSessionToken: sessionToken,
       userRole: resolvedRole,
+      hasPassword: Boolean(
+        hasUserPasswordSet(matchedUser) || hasUserPasswordSet(matchedSub)
+      ),
+      ...(String(matchedUser?.password_hash || '').trim()
+        ? {
+            password_hash: String(matchedUser?.password_hash || '').trim(),
+          }
+        : {}),
+      ...(String(matchedUser?.plain_password || matchedUser?.password || '').trim()
+        ? {
+            password: String(
+              matchedUser?.plain_password || matchedUser?.password || ''
+            ).trim(),
+            plain_password: String(
+              matchedUser?.plain_password || matchedUser?.password || ''
+            ).trim(),
+          }
+        : {}),
       ...(isOwner
         ? {
             isLifetimeFree: true,
@@ -913,26 +888,24 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       const deviceModel = getDeviceModelName();
 
       // Fast lightweight duplicate/existence projection (never pulls heavy base64 CNIC photos)
-      const [usersDupRes, clientUsersDupRes, subsDupRes, masterCfg, publicIp, serverNowMs] =
+      const [usersDupRes, subsDupRes, masterCfg, publicIp, serverNowMs] =
         await Promise.all([
           fetchDuplicateCheckRows('users', 8000),
-          fetchDuplicateCheckRows('client_users', 8000),
           fetchDuplicateCheckRows('subscriptions', 8000),
           fetchMasterEngineConfigFromSupabase(),
           getClientPublicIpAddress(),
           fetchSupabaseServerTimeMs(),
         ]);
 
-      if (!usersDupRes.ok && !clientUsersDupRes.ok) {
+      if (!usersDupRes.ok) {
         setErrorMsg(
-          `Database connection error (${usersDupRes.error || clientUsersDupRes.error || 'Supabase unreachable'}). Internet check karein.`
+          `Database connection error (${usersDupRes.error || 'Supabase unreachable'}). Internet check karein.`
         );
         setInfoMsg(null);
         return;
       }
 
       const usersList = usersDupRes.rows;
-      const clientUsersList = clientUsersDupRes.rows;
       const subsList = subsDupRes.rows;
       const uacList = Array.isArray(masterCfg?.userAccessControl)
         ? masterCfg.userAccessControl
@@ -944,7 +917,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       const emailMatch = findExistingAccountComboMatch({
         email: gEmail,
         usersList,
-        clientUsersList,
         subsList,
         uacList,
         identityOnly: true,
@@ -952,20 +924,13 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
       if (
         emailMatch.matchedUser ||
-        emailMatch.matchedClientUser ||
         emailMatch.matchedSub ||
         emailMatch.matchedUac
       ) {
         // Fetch targeted full rows for the matched user before logging in
-        const [fullU, fullCu, fullSub] = await Promise.all([
+        const [fullU, fullSub] = await Promise.all([
           callSupabaseProxy({
             table: 'users',
-            method: 'GET',
-            query: `email=ilike.${encodeURIComponent(gEmail)}&select=*&limit=5`,
-            timeoutMs: 7000,
-          }),
-          callSupabaseProxy({
-            table: 'client_users',
             method: 'GET',
             query: `email=ilike.${encodeURIComponent(gEmail)}&select=*&limit=5`,
             timeoutMs: 7000,
@@ -979,34 +944,20 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         ]);
         const fullMatchedUser =
           (Array.isArray(fullU.data) && fullU.data[0]) || emailMatch.matchedUser;
-        const fullMatchedClientUser =
-          (Array.isArray(fullCu.data) && fullCu.data[0]) || emailMatch.matchedClientUser;
         const fullMatchedSub =
           (Array.isArray(fullSub.data) && fullSub.data[0]) || emailMatch.matchedSub;
 
         setPendingGoogleUser(null);
 
         const existingPhoneDigits = normalizePhoneDigits(
-          String(
-            fullMatchedUser?.phone ||
-              fullMatchedClientUser?.phone ||
-              fullMatchedSub?.phone ||
-              ''
-          )
+          String(fullMatchedUser?.phone || fullMatchedSub?.phone || '')
         );
         const existingCnicDigits = normalizeCnicDigits(
-          String(
-            fullMatchedUser?.cnic ||
-              fullMatchedClientUser?.cnic ||
-              fullMatchedSub?.cnic ||
-              ''
-          )
+          String(fullMatchedUser?.cnic || fullMatchedSub?.cnic || '')
         );
         const existingFront = String(
           fullMatchedUser?.cnic_front_url ||
             fullMatchedUser?.cnic_front ||
-            fullMatchedClientUser?.cnic_front_url ||
-            fullMatchedClientUser?.cnic_front ||
             fullMatchedSub?.cnic_front_url ||
             fullMatchedSub?.cnic_front ||
             ''
@@ -1014,14 +965,12 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         const existingBack = String(
           fullMatchedUser?.cnic_back_url ||
             fullMatchedUser?.cnic_back ||
-            fullMatchedClientUser?.cnic_back_url ||
-            fullMatchedClientUser?.cnic_back ||
             fullMatchedSub?.cnic_back_url ||
             fullMatchedSub?.cnic_back ||
             ''
         ).trim();
 
-        const matchedAllRows = [fullMatchedUser, fullMatchedClientUser, fullMatchedSub].filter(Boolean);
+        const matchedAllRows = [fullMatchedUser, fullMatchedSub].filter(Boolean);
         const isMatchedSelfDeleted =
           !isOwner &&
           matchedAllRows.some(
@@ -1092,29 +1041,17 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             return;
           }
 
-          const prefillName = String(
-            fullMatchedUser?.name || fullMatchedClientUser?.name || gName
-          ).trim();
+          const prefillName = String(fullMatchedUser?.name || gName).trim();
           const prefillCompany = String(
-            fullMatchedUser?.company_name ||
-              fullMatchedClientUser?.company_name ||
-              `${prefillName} Aluminium & Glass`
+            fullMatchedUser?.company_name || `${prefillName} Aluminium & Glass`
           ).trim();
           const prefillPhone = String(
-            fullMatchedUser?.phone ||
-              fullMatchedClientUser?.phone ||
-              fullMatchedSub?.phone ||
-              ''
+            fullMatchedUser?.phone || fullMatchedSub?.phone || ''
           ).trim();
           const prefillCnic = String(
-            fullMatchedUser?.cnic ||
-              fullMatchedClientUser?.cnic ||
-              fullMatchedSub?.cnic ||
-              ''
+            fullMatchedUser?.cnic || fullMatchedSub?.cnic || ''
           ).trim();
-          const prefillAddr = String(
-            fullMatchedUser?.shop_address || fullMatchedClientUser?.shop_address || ''
-          ).trim();
+          const prefillAddr = String(fullMatchedUser?.shop_address || '').trim();
 
           setGpName(prefillName);
           setGpPhone(prefillPhone);
@@ -1138,7 +1075,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             serverNowMs,
             existingMatch: {
               matchedUser: fullMatchedUser,
-              matchedClientUser: fullMatchedClientUser,
               matchedSub: fullMatchedSub,
               matchedUac: emailMatch.matchedUac,
             },
@@ -1177,31 +1113,24 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             subscription_expiry: carry.trialExpiresAt,
           };
           const uF = buildRowPatchFilter(fullMatchedUser, `email=ilike.${encodeURIComponent(gEmail)}`);
-          const cuF = buildRowPatchFilter(fullMatchedClientUser, `email=ilike.${encodeURIComponent(gEmail)}`);
           const sF = buildRowPatchFilter(fullMatchedSub, `email=ilike.${encodeURIComponent(gEmail)}`);
           await Promise.all([
             fullMatchedUser
               ? callSupabaseProxy({ table: 'users', method: 'PATCH', query: uF, payload: carryPatch, timeoutMs: 7000 }).catch(() => null)
-              : Promise.resolve(null),
-            fullMatchedClientUser
-              ? callSupabaseProxy({ table: 'client_users', method: 'PATCH', query: cuF, payload: carryPatch, timeoutMs: 7000 }).catch(() => null)
               : Promise.resolve(null),
             fullMatchedSub
               ? callSupabaseProxy({ table: 'subscriptions', method: 'PATCH', query: sF, payload: carryPatch, timeoutMs: 7000 }).catch(() => null)
               : Promise.resolve(null),
           ]);
           if (fullMatchedUser) Object.assign(fullMatchedUser, carryPatch);
-          if (fullMatchedClientUser) Object.assign(fullMatchedClientUser, carryPatch);
           if (fullMatchedSub) Object.assign(fullMatchedSub, carryPatch);
         }
 
         await loginIntoMatchedExistingRecord({
           matchedUser: fullMatchedUser,
-          matchedClientUser: fullMatchedClientUser,
           matchedSub: fullMatchedSub,
           matchedUac: emailMatch.matchedUac,
           usersList: fullMatchedUser ? [fullMatchedUser] : usersList,
-          clientUsersList: fullMatchedClientUser ? [fullMatchedClientUser] : clientUsersList,
           subsList: fullMatchedSub ? [fullMatchedSub] : subsList,
           masterCfg,
           publicIp,
@@ -1222,7 +1151,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         ipAddress: publicIp,
         macAddress,
         usersList,
-        clientUsersList,
         subsList,
         uacList,
         identityOnly: isOwner,
@@ -1232,7 +1160,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         !isOwner &&
           !deviceComboMatch.allowMultiAccount &&
           (deviceComboMatch.matchedUser ||
-            deviceComboMatch.matchedClientUser ||
             deviceComboMatch.matchedSub ||
             deviceComboMatch.matchedUac ||
             deviceComboMatch.hasPriorTrialOrAccount)
@@ -1369,38 +1296,14 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         created_at: nowIso,
       };
 
-      // Strict Database Insert (both users AND client_users MUST succeed — zero silent offline fallback)
-      const [uRes, cuRes] = await Promise.all([
+      // Strict Database Insert (users MUST succeed — zero silent offline fallback)
+      const [uRes] = await Promise.all([
         callSupabaseProxy({
           table: 'users',
           method: 'POST',
           upsert: true,
           payload: newUserPayload,
           timeoutMs: 12000,
-        }),
-        callSupabaseProxy({
-          table: 'client_users',
-          method: 'POST',
-          upsert: true,
-          payload: {
-            id: recordUuid,
-            device_id: activeDeviceId,
-            name: gName,
-            email: gEmail,
-            phone: '',
-            cnic: '',
-            shop_address: resolvedGpsAddress,
-            role: userRole,
-            ...(publicIp ? { ip_address: publicIp, last_ip: publicIp } : {}),
-            mac_address: macAddress,
-            device_model: deviceModel,
-            fingerprint_enabled: true,
-            active_session_token: sessionToken,
-            is_online: true,
-            last_seen: nowIso,
-            created_at: nowIso,
-          },
-          timeoutMs: 10000,
         }),
         callSupabaseProxy({
           table: 'subscriptions',
@@ -1411,11 +1314,10 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         }),
       ]);
 
-      if (!uRes.ok || !cuRes.ok) {
-        const errs: string[] = [];
-        if (!uRes.ok) errs.push(`users: ${uRes.error || `HTTP ${uRes.status}`}`);
-        if (!cuRes.ok) errs.push(`client_users: ${cuRes.error || `HTTP ${cuRes.status}`}`);
-        setErrorMsg(`Database save error — profile create nahi hua (${errs.join(' | ')}).`);
+      if (!uRes.ok) {
+        setErrorMsg(
+          `Database save error — profile create nahi hua (users: ${uRes.error || `HTTP ${uRes.status}`}).`
+        );
         setInfoMsg(null);
         return;
       }
@@ -1530,19 +1432,18 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
     setIsSavingGoogleProfile(true);
     try {
       const activeDeviceId = googleProfileStep.activeDeviceId || getOrCreateClientDeviceId();
-      const [usersDupRes, clientUsersDupRes, subsDupRes, masterCfg, publicIp, serverNowMs] =
+      const [usersDupRes, subsDupRes, masterCfg, publicIp, serverNowMs] =
         await Promise.all([
           fetchDuplicateCheckRows('users', 8000),
-          fetchDuplicateCheckRows('client_users', 8000),
           fetchDuplicateCheckRows('subscriptions', 8000),
           fetchMasterEngineConfigFromSupabase(),
           getClientPublicIpAddress(),
           fetchSupabaseServerTimeMs(),
         ]);
 
-      if (!usersDupRes.ok && !clientUsersDupRes.ok) {
+      if (!usersDupRes.ok) {
         setErrorMsg(
-          `Database connection error (${usersDupRes.error || clientUsersDupRes.error || 'Supabase unreachable'}). Profile save nahi hua.`
+          `Database connection error (${usersDupRes.error || 'Supabase unreachable'}). Profile save nahi hua.`
         );
         return;
       }
@@ -1555,7 +1456,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
       const existingOwnDev = String(
         googleProfileStep.existingMatch?.matchedUser?.device_id ||
-          googleProfileStep.existingMatch?.matchedClientUser?.device_id ||
           googleProfileStep.existingMatch?.matchedSub?.device_id ||
           ''
       ).trim();
@@ -1570,7 +1470,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         });
 
       const otherUsers = excludeSelfRows(usersDupRes.rows);
-      const otherClientUsers = excludeSelfRows(clientUsersDupRes.rows);
       const otherSubs = excludeSelfRows(subsDupRes.rows);
       const otherUac = excludeSelfRows(uacList);
 
@@ -1583,7 +1482,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         ipAddress: googleProfileStep.existingMatch ? undefined : publicIp,
         macAddress: googleProfileStep.existingMatch ? undefined : googleProfileStep.macAddress,
         usersList: otherUsers,
-        clientUsersList: otherClientUsers,
         subsList: otherSubs,
         uacList: otherUac,
         identityOnly: false,
@@ -1626,29 +1524,20 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
       // Case 1: Returning incomplete Google user — patch existing record & sign in preserving (or carrying forward expired) trial
       if (googleProfileStep.existingMatch) {
-        const { matchedUser, matchedClientUser, matchedSub, matchedUac } =
+        const { matchedUser, matchedSub, matchedUac } =
           googleProfileStep.existingMatch;
 
-        const targetEmail = String(
-          matchedUser?.email || matchedClientUser?.email || gEmail
-        ).trim();
-        const targetDev = String(
-          matchedUser?.device_id || matchedClientUser?.device_id || ''
-        ).trim();
+        const targetEmail = String(matchedUser?.email || gEmail).trim();
+        const targetDev = String(matchedUser?.device_id || '').trim();
         const isExistingReset =
           !targetDev ||
           targetDev.toLowerCase() === 'null' ||
           targetDev.startsWith('RESET_') ||
           isRowDeviceResetOrEmpty(matchedUser) ||
-          isRowDeviceResetOrEmpty(matchedClientUser) ||
           isRowDeviceResetOrEmpty(matchedSub);
         const finalBoundDeviceId = isExistingReset ? activeDeviceId : targetDev;
         const userPatchQuery = buildRowPatchFilter(
           matchedUser,
-          `email=ilike.${encodeURIComponent(targetEmail)}`
-        );
-        const clientPatchQuery = buildRowPatchFilter(
-          matchedClientUser,
           `email=ilike.${encodeURIComponent(targetEmail)}`
         );
         const subPatchQuery = buildRowPatchFilter(
@@ -1681,7 +1570,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             }
           : {};
 
-        const [uPatchRes, cuPatchRes] = await Promise.all([
+        const [uPatchRes] = await Promise.all([
           matchedUser
             ? callSupabaseProxy({
                 table: 'users',
@@ -1752,34 +1641,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
                 },
                 timeoutMs: 12000,
               }),
-          callSupabaseProxy({
-            table: 'client_users',
-            method: matchedClientUser ? 'PATCH' : 'POST',
-            ...(matchedClientUser
-              ? { query: clientPatchQuery }
-              : { upsert: true }),
-            payload: {
-              ...(matchedClientUser ? {} : { id: generateSafeUUID(), email: gEmail, created_at: nowIso }),
-              device_id: finalBoundDeviceId,
-              name: cleanName,
-              company_name: cleanCompany,
-              phone: cleanPhone,
-              cnic: cleanCnic,
-              shop_address: resolvedAddress,
-              cnic_front: gpCnicFront,
-              cnic_back: gpCnicBack,
-              cnic_front_url: gpCnicFront,
-              cnic_back_url: gpCnicBack,
-              otp_verified: true,
-              email_verified: true,
-              ...stepNetTelemetry,
-              ...carryFields,
-              device_model: googleProfileStep.deviceModel,
-              fingerprint_enabled: true,
-              last_seen: nowIso,
-            },
-            timeoutMs: 10000,
-          }),
           matchedSub
             ? callSupabaseProxy({
                 table: 'subscriptions',
@@ -1804,9 +1665,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             : Promise.resolve({ ok: true }),
         ]);
 
-        if (!uPatchRes.ok && !cuPatchRes.ok) {
+        if (!uPatchRes.ok) {
           setErrorMsg(
-            `Database save error — profile update nahi hua (${uPatchRes.error || cuPatchRes.error || 'Network error'}).`
+            `Database save error — profile update nahi hua (${uPatchRes.error || 'Network error'}).`
           );
           return;
         }
@@ -1827,31 +1688,14 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
           cnic_back_url: gpCnicBack,
           ...carryFields,
         };
-        const updatedMatchedClient = {
-          ...(matchedClientUser || {}),
-          device_id: finalBoundDeviceId,
-          name: cleanName,
-          company_name: cleanCompany,
-          phone: cleanPhone,
-          email: gEmail,
-          cnic: cleanCnic,
-          shop_address: resolvedAddress,
-          cnic_front: gpCnicFront,
-          cnic_back: gpCnicBack,
-          cnic_front_url: gpCnicFront,
-          cnic_back_url: gpCnicBack,
-          ...carryFields,
-        };
         const updatedMatchedSub = matchedSub ? { ...matchedSub, ...carryFields } : matchedSub;
 
         setGoogleProfileStep(null);
         await loginIntoMatchedExistingRecord({
           matchedUser: updatedMatchedUser,
-          matchedClientUser: updatedMatchedClient,
           matchedSub: updatedMatchedSub,
           matchedUac,
           usersList: [updatedMatchedUser],
-          clientUsersList: [updatedMatchedClient],
           subsList: updatedMatchedSub ? [updatedMatchedSub] : subsDupRes.rows,
           masterCfg: effectiveMasterCfg,
           publicIp: publicIp || googleProfileStep.publicIp,
@@ -1892,13 +1736,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             (String(r.email || '').trim().toLowerCase() === gEmail ||
               (r.is_self_deleted === true && String(r.device_id || '').trim() === activeDeviceId))
         ) || null;
-      const reuseMatchedClientUser =
-        [...clientUsersDupRes.rows, ...priorMatchRows].find(
-          (r: any) =>
-            r &&
-            (String(r.email || '').trim().toLowerCase() === gEmail ||
-              (r.is_self_deleted === true && String(r.device_id || '').trim() === activeDeviceId))
-        ) || null;
       const reuseMatchedSub =
         [...subsDupRes.rows, ...priorMatchRows].find(
           (r: any) =>
@@ -1907,7 +1744,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
               (r.is_self_deleted === true && String(r.device_id || '').trim() === activeDeviceId))
         ) || null;
 
-      const recordUuid = String(reuseMatchedUser?.id || reuseMatchedClientUser?.id || '').trim() || generateSafeUUID();
+      const recordUuid = String(reuseMatchedUser?.id || '').trim() || generateSafeUUID();
 
       const newUserPayload: Record<string, any> = {
         id: recordUuid,
@@ -2003,7 +1840,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         created_at: nowIso,
       };
 
-      const [uRes, cuRes, subRes] = await Promise.all([
+      const [uRes, subRes] = await Promise.all([
         reuseMatchedUser
           ? callSupabaseProxyWithRetry({
               table: 'users',
@@ -2020,85 +1857,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
               payload: newUserPayload,
               timeoutMs: 14000,
               retries: 3,
-            }),
-        reuseMatchedClientUser
-          ? callSupabaseProxy({
-              table: 'client_users',
-              method: 'PATCH',
-              query: buildRowPatchFilter(reuseMatchedClientUser, `email=ilike.${encodeURIComponent(gEmail)}`),
-              payload: {
-                device_id: activeDeviceId,
-                name: cleanName,
-                email: gEmail,
-                phone: cleanPhone,
-                cnic: cleanCnic,
-                shop_address: resolvedAddress,
-                company_name: cleanCompany,
-                cnic_front: gpCnicFront,
-                cnic_back: gpCnicBack,
-                cnic_front_url: gpCnicFront,
-                cnic_back_url: gpCnicBack,
-                otp_verified: true,
-                email_verified: true,
-                role: userRole,
-                ...newGoogleNetTelemetry,
-                is_self_deleted: false,
-                trial_used: true,
-                account_status: effectiveStatus,
-                status: effectiveStatus,
-                trial_start_time: effectiveTrialStart,
-                activated_until: expiry,
-                activated_until_ms: expiry,
-                device_model: googleProfileStep.deviceModel,
-                fingerprint_enabled: true,
-                active_session_token: sessionToken,
-                force_logout_at: null,
-                forced_logout_at: null,
-                force_password_reset: false,
-                is_online: true,
-                last_seen: nowIso,
-              },
-              timeoutMs: 10000,
-            })
-          : callSupabaseProxy({
-              table: 'client_users',
-              method: 'POST',
-              upsert: true,
-              payload: {
-                id: recordUuid,
-                device_id: activeDeviceId,
-                name: cleanName,
-                email: gEmail,
-                phone: cleanPhone,
-                cnic: cleanCnic,
-                shop_address: resolvedAddress,
-                company_name: cleanCompany,
-                cnic_front: gpCnicFront,
-                cnic_back: gpCnicBack,
-                cnic_front_url: gpCnicFront,
-                cnic_back_url: gpCnicBack,
-                otp_verified: true,
-                email_verified: true,
-                role: userRole,
-                ...newGoogleNetTelemetry,
-                is_self_deleted: false,
-                trial_used: true,
-                account_status: effectiveStatus,
-                status: effectiveStatus,
-                trial_start_time: effectiveTrialStart,
-                activated_until: expiry,
-                activated_until_ms: expiry,
-                device_model: googleProfileStep.deviceModel,
-                fingerprint_enabled: true,
-                active_session_token: sessionToken,
-                force_logout_at: null,
-                forced_logout_at: null,
-                force_password_reset: false,
-                is_online: true,
-                last_seen: nowIso,
-                created_at: nowIso,
-              },
-              timeoutMs: 10000,
             }),
         reuseMatchedSub
           ? callSupabaseProxy({
@@ -2117,11 +1875,10 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             }),
       ]);
 
-      if (!uRes.ok || !cuRes.ok) {
-        const errs: string[] = [];
-        if (!uRes.ok) errs.push(`users: ${uRes.error || `HTTP ${uRes.status}`}`);
-        if (!cuRes.ok) errs.push(`client_users: ${cuRes.error || `HTTP ${cuRes.status}`}`);
-        setErrorMsg(`Database save error — profile create nahi hua (${errs.join(' | ')}).`);
+      if (!uRes.ok) {
+        setErrorMsg(
+          `Database save error — profile create nahi hua (users: ${uRes.error || `HTTP ${uRes.status}`}).`
+        );
         return;
       }
 
@@ -2176,6 +1933,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         trialExpiresAt: expiry,
         activeSessionToken: sessionToken,
         userRole,
+        hasPassword: false,
       };
 
       if (typeof window !== 'undefined' && window.history?.replaceState) {
@@ -2498,7 +2256,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
     const formattedPhone = phoneDigits.length >= 7 ? formatPakPhone(strippedInput) : '';
     const formattedCnic = cnicDigits.length === 13 ? formatPakCnic(cnicDigits) : rawId;
 
-    // Targeted OR search across BOTH users and client_users (case-insensitive email, all Pakistani phone variants, formatted/raw CNIC)
+    // Targeted OR search across users (case-insensitive email, all Pakistani phone variants, formatted/raw CNIC)
     const orFilters: string[] = [];
     const fallbackEqFilters: string[] = [];
     const subPhoneFilters: string[] = [];
@@ -2532,7 +2290,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         : null;
 
     const [multiTableRes, initialSubRes, masterCfg, publicIp, serverNowMs] = await Promise.all([
-      queryUsersAndClientUsersByOrFilter({
+      queryUsersByOrFilter({
         primaryClauses: orFilters,
         fallbackEqClauses: fallbackEqFilters,
         limit: 10,
@@ -2551,17 +2309,11 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       fetchSupabaseServerTimeMs(),
     ]);
     const directUserRes = multiTableRes.usersRes;
-    const clientUsersRes = multiTableRes.clientUsersRes;
 
     let directSubRes = initialSubRes;
     const firstMatchedUser = Array.isArray(directUserRes.data) ? directUserRes.data[0] : null;
-    const firstMatchedClient = Array.isArray(clientUsersRes.data) ? clientUsersRes.data[0] : null;
-    const resolvedSubDev = String(
-      firstMatchedUser?.device_id || firstMatchedClient?.device_id || ''
-    ).trim();
-    const resolvedSubPhone = String(
-      firstMatchedUser?.phone || firstMatchedClient?.phone || ''
-    ).trim();
+    const resolvedSubDev = String(firstMatchedUser?.device_id || '').trim();
+    const resolvedSubPhone = String(firstMatchedUser?.phone || '').trim();
     if (
       (!Array.isArray(directSubRes.data) || directSubRes.data.length === 0) &&
       (resolvedSubDev || resolvedSubPhone)
@@ -2605,9 +2357,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
     const directUsers = sortRowsByLatestTimestamp(
       Array.isArray(directUserRes.data) ? directUserRes.data : []
     );
-    const clientUsersList = sortRowsByLatestTimestamp(
-      Array.isArray(clientUsersRes.data) ? clientUsersRes.data : []
-    );
     const directSubs = sortRowsByLatestTimestamp(
       Array.isArray(directSubRes.data) ? directSubRes.data : []
     );
@@ -2618,38 +2367,33 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       : Object.values(masterCfg?.userAccessControl || {});
 
     const matchedUser = directUsers.find(matchesIdentity) || null;
-    const matchedClientUser = clientUsersList.find(matchesIdentity) || null;
     const matchedSub = directSubs.find(matchesIdentity) || null;
     const matchedUac: any = uacList.find(matchesIdentity) || null;
 
     const resolvedRole: BossUserRole = resolveUserRole({
       email:
         matchedUser?.email ||
-        matchedClientUser?.email ||
         matchedUac?.email ||
         matchedSub?.email ||
         (isEmailInput ? rawId.toLowerCase() : ''),
       phone:
         matchedUser?.phone ||
-        matchedClientUser?.phone ||
         matchedUac?.phone ||
         matchedSub?.phone ||
         (!isEmailInput && phoneDigits.length >= 10 ? formattedPhone : ''),
       cnic:
         matchedUser?.cnic ||
-        matchedClientUser?.cnic ||
         matchedUac?.cnic ||
         matchedSub?.cnic ||
         (cnicDigits.length >= 13 ? formattedCnic : ''),
       matchedUser,
-      matchedClientUser,
       matchedSub,
       matchedUac,
       masterCfg,
     });
     const isOwner = resolvedRole === 'OWNER';
 
-    if (!matchedUser && !matchedClientUser && !matchedUac && !matchedSub && !isOwner) {
+    if (!matchedUser && !matchedUac && !matchedSub && !isOwner) {
       setErrorMsg('Account nahi mila, pehle Create Account karein.');
       setShowSwitchToRegisterHint(true);
       return false;
@@ -2664,21 +2408,18 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
     const targetEmailCheck = String(
       matchedUser?.email ||
-        matchedClientUser?.email ||
         matchedUac?.email ||
         matchedSub?.email ||
         (isEmailInput ? rawId.toLowerCase() : isOwner ? 'ssaboor2t@gmail.com' : '')
     );
     const targetPhoneCheck = String(
       matchedUser?.phone ||
-        matchedClientUser?.phone ||
         matchedUac?.phone ||
         matchedSub?.phone ||
         (!isEmailInput && phoneDigits.length >= 10 ? formattedPhone : '')
     );
     const targetCnicCheck = String(
       matchedUser?.cnic ||
-        matchedClientUser?.cnic ||
         matchedUac?.cnic ||
         matchedSub?.cnic ||
         (cnicDigits.length >= 10 ? formattedCnic : '')
@@ -2689,26 +2430,24 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
     const preBlockCheck = evaluateClientAccessState({
       session: {
         verified: true,
-        deviceId: matchedUser?.device_id || matchedClientUser?.device_id || activeDeviceId,
+        deviceId: matchedUser?.device_id || activeDeviceId,
         name: String(
           matchedUser?.name ||
-            matchedClientUser?.name ||
             matchedUac?.name ||
             (isOwner ? 'Syed Saboor Nawab (Owner)' : 'Client')
         ),
         phone: targetPhoneCheck,
         email: targetEmailCheck,
         cnic: targetCnicCheck,
-        shopAddress: String(matchedUser?.shop_address || matchedClientUser?.shop_address || ''),
+        shopAddress: String(matchedUser?.shop_address || ''),
         loggedInAt: now,
         activeSessionToken: sessionToken,
         userRole: resolvedRole,
       },
-      clientDeviceId: matchedUser?.device_id || matchedClientUser?.device_id || activeDeviceId,
+      clientDeviceId: matchedUser?.device_id || activeDeviceId,
       clientIpAddress: publicIp,
       clientMacAddress: macAddress,
       usersList,
-      clientUsersList,
       subsList,
       masterCfg,
       serverNowMs: now,
@@ -2738,7 +2477,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       !opts.afterForcePasswordReset &&
       !isOwner &&
       (isTruthyResetFlag(matchedUser?.force_password_reset) ||
-        isTruthyResetFlag(matchedClientUser?.force_password_reset) ||
         isTruthyResetFlag(matchedSub?.force_password_reset));
 
     if (requiresForcePasswordReset) {
@@ -2752,18 +2490,14 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
       const accountPhone = targetPhoneCheck.trim();
       const accountName = String(
-        matchedUser?.name || matchedClientUser?.name || matchedSub?.user_name || 'Valued Client'
+        matchedUser?.name || matchedSub?.user_name || 'Valued Client'
       ).trim();
       const accountDeviceId = String(
-        matchedUser?.device_id || matchedClientUser?.device_id || activeDeviceId || ''
+        matchedUser?.device_id || activeDeviceId || ''
       ).trim();
 
       const fpUFilter = buildRowPatchFilter(
         matchedUser,
-        `email=ilike.${encodeURIComponent(accountEmail)}`
-      );
-      const fpCuFilter = buildRowPatchFilter(
-        matchedClientUser,
         `email=ilike.${encodeURIComponent(accountEmail)}`
       );
 
@@ -2810,19 +2544,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
               timeoutMs: 6000,
             }).catch(() => ({ ok: false }))
           : Promise.resolve({ ok: false }),
-        matchedClientUser
-          ? callSupabaseProxy({
-              table: 'client_users',
-              method: 'PATCH',
-              query: fpCuFilter,
-              payload: {
-                active_session_token: resetSessionToken,
-                otp_code: fallbackOtp,
-                email_otp: fallbackOtp,
-              },
-              timeoutMs: 6000,
-            }).catch(() => ({ ok: false }))
-          : Promise.resolve({ ok: false }),
         callSupabaseProxy({
           table: 'subscriptions',
           method: 'PATCH',
@@ -2841,13 +2562,11 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       setFpIdentifier(accountEmail || rawId);
       setFpMatchedAccount({
         matchedUser,
-        matchedClientUser,
         email: accountEmail,
         phone: accountPhone,
         name: accountName,
         deviceId: accountDeviceId,
         userFilter: fpUFilter,
-        clientUserFilter: fpCuFilter,
       });
       setFpOtpInput('');
       setFpNewPassword('');
@@ -2868,15 +2587,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
     }
 
     // Password verification (when account has a password_hash or plain password stored)
-    const storedHash = String(
-      matchedUser?.password_hash || matchedClientUser?.password_hash || ''
-    ).trim();
+    const storedHash = String(matchedUser?.password_hash || '').trim();
     const storedPlain = String(
-      matchedUser?.plain_password ||
-        matchedUser?.password ||
-        matchedClientUser?.plain_password ||
-        matchedClientUser?.password ||
-        ''
+      matchedUser?.plain_password || matchedUser?.password || ''
     ).trim();
     if (!opts.skipPasswordCheck) {
       if (storedHash) {
@@ -2909,7 +2622,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
     const loginDevCandidates = [
       matchedUser?.device_id,
-      matchedClientUser?.device_id,
       matchedSub?.device_id,
       matchedUac?.device_id,
       matchedUac?.deviceId,
@@ -2918,11 +2630,24 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       .filter((d) => Boolean(d) && d.toLowerCase() !== 'null' && d.toLowerCase() !== 'undefined');
 
     const resetDeviceId = loginDevCandidates.find((d) => d.startsWith('RESET_')) || '';
-    const existingMatchedLoginRows = [matchedUser, matchedClientUser, matchedSub, matchedUac].filter(Boolean);
+    const existingMatchedLoginRows = [matchedUser, matchedSub, matchedUac].filter(Boolean);
+    const primaryLoginAuthRows = [matchedUser].filter(Boolean);
+    const loginCloudSessToken = String(matchedUser?.active_session_token || '').trim();
+    const hasLoginResetPrefix = [matchedUser, matchedSub].some((r) =>
+      String(r?.device_id || r?.deviceId || '').trim().startsWith('RESET_')
+    );
+    const isPrimaryLoginUnbound =
+      primaryLoginAuthRows.length > 0
+        ? primaryLoginAuthRows.every(isRowDeviceResetOrEmpty) ||
+          (Boolean(matchedUser) &&
+            isRowDeviceResetOrEmpty(matchedUser) &&
+            (!loginCloudSessToken || loginCloudSessToken.startsWith('RESET_')))
+        : existingMatchedLoginRows.length === 0 || existingMatchedLoginRows.every(isRowDeviceResetOrEmpty);
     const isDeviceResetOrUnbound =
       Boolean(resetDeviceId) ||
+      hasLoginResetPrefix ||
       loginDevCandidates.length === 0 ||
-      existingMatchedLoginRows.some(isRowDeviceResetOrEmpty);
+      isPrimaryLoginUnbound;
     const cloudDeviceId = resetDeviceId || loginDevCandidates[0] || '';
 
     const latestForceLogoutTs = Math.max(
@@ -2930,10 +2655,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       parseTimestampMs(matchedUser?.forced_logout_at),
       parseTimestampMs(matchedUser?.forcedLogoutAt),
       parseTimestampMs(matchedUser?.forceLogoutAt),
-      parseTimestampMs(matchedClientUser?.force_logout_at),
-      parseTimestampMs(matchedClientUser?.forced_logout_at),
-      parseTimestampMs(matchedClientUser?.forcedLogoutAt),
-      parseTimestampMs(matchedClientUser?.forceLogoutAt),
       parseTimestampMs(matchedSub?.force_logout_at),
       parseTimestampMs(matchedSub?.forced_logout_at),
       parseTimestampMs(matchedSub?.forcedLogoutAt),
@@ -3014,7 +2735,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       : '';
 
     const loginUserFilter = buildRowPatchFilter(matchedUser, fallbackLoginFilter);
-    const loginClientFilter = buildRowPatchFilter(matchedClientUser, fallbackLoginFilter || loginUserFilter);
     const loginSubFilter = buildRowPatchFilter(matchedSub, fallbackLoginFilter || loginUserFilter);
 
     setManualLoggedOut(false);
@@ -3046,27 +2766,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
           timeoutMs: 10000,
         }),
         callSupabaseProxy({
-          table: 'client_users',
-          method: 'POST',
-          upsert: true,
-          payload: {
-            device_id: activeDeviceId,
-            name: ownerName,
-            email: targetEmailCheck,
-            phone: targetPhoneCheck,
-            cnic: targetCnicCheck,
-            role: 'OWNER',
-            ...loginNetTelemetry,
-            device_model: deviceModel,
-            fingerprint_enabled: true,
-            active_session_token: sessionToken,
-            is_online: true,
-            last_seen: nowIso,
-            created_at: nowIso,
-          },
-          timeoutMs: 8000,
-        }).catch(() => ({ ok: false })),
-        callSupabaseProxy({
           table: 'subscriptions',
           method: 'POST',
           upsert: true,
@@ -3086,7 +2785,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         }),
       ]).catch(() => {});
     } else {
-      const allowMultiAccount = isOwner || checkIsMultiAccountAllowed([matchedUser, matchedClientUser, matchedSub, matchedUac]);
+      const allowMultiAccount = isOwner || checkIsMultiAccountAllowed([matchedUser, matchedSub, matchedUac]);
       if (!isOwner && !isDeviceResetOrUnbound && enforceLock && !allowMultiAccount && cloudDeviceId && cloudDeviceId !== activeDeviceId) {
         setErrorMsg(
           'Yeh account kisi aur device par registered hai. Admin se Device Reset karwayein.'
@@ -3096,25 +2795,23 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       const shouldRebindDevice = Boolean(isDeviceResetOrUnbound || !cloudDeviceId);
       const targetUserSyncDevId = shouldRebindDevice ? activeDeviceId : cloudDeviceId;
       const createUserPayload =
-        !matchedUser && (matchedClientUser || matchedSub)
+        !matchedUser && matchedSub
           ? {
               device_id: targetUserSyncDevId,
               user_id: targetUserSyncDevId,
-              name: String(
-                matchedClientUser?.name || matchedSub?.user_name || matchedUac?.name || 'Valued Client'
-              ),
-              company_name: String(matchedClientUser?.company_name || ''),
+              name: String(matchedSub?.user_name || matchedUac?.name || 'Valued Client'),
+              company_name: '',
               email: targetEmailCheck,
               phone: targetPhoneCheck,
               cnic: targetCnicCheck,
-              shop_address: String(matchedClientUser?.shop_address || ''),
+              shop_address: '',
               ...(storedHash ? { password_hash: storedHash } : {}),
               ...(storedPlain ? { password: storedPlain, plain_password: storedPlain } : {}),
-              otp_verified: Boolean(matchedClientUser?.otp_verified ?? true),
-              email_verified: Boolean(matchedClientUser?.email_verified ?? true),
+              otp_verified: true,
+              email_verified: true,
               force_password_reset: false,
               ...commonTelemetryPayload,
-              created_at: matchedClientUser?.created_at || matchedSub?.created_at || nowIso,
+              created_at: matchedSub?.created_at || nowIso,
             }
           : null;
 
@@ -3122,26 +2819,12 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         targetDeviceId: targetUserSyncDevId,
         sessionToken,
         matchedUser,
-        matchedClientUser,
         matchedSub,
         email: targetEmailCheck,
         phone: targetPhoneCheck,
         userFilter: loginUserFilter,
-        clientUserFilter: loginClientFilter,
         subFilter: loginSubFilter,
         userPatchPayload: commonTelemetryPayload,
-        clientUserPatchPayload: {
-          active_session_token: sessionToken,
-          force_logout_at: null,
-          forced_logout_at: null,
-          force_password_reset: false,
-          is_online: true,
-          last_seen: nowIso,
-          last_cloud_sync: safeLoginNow,
-          ...loginNetTelemetry,
-          device_model: deviceModel,
-          fingerprint_enabled: true,
-        },
         subPatchPayload: {
           ...loginNetTelemetry,
           ...ownerVipFields,
@@ -3152,12 +2835,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         rebindDeviceId: shouldRebindDevice,
       });
 
-      if (
-        !isOwner &&
-        bindResult.rlsError &&
-        !bindResult.usersWriteOk &&
-        !bindResult.clientUsersWriteOk
-      ) {
+      if (!isOwner && bindResult.rlsError && !bindResult.usersWriteOk) {
         setErrorMsg(
           `Database update blocked (${bindResult.rlsError}). Supabase RLS UPDATE policy check karein.`
         );
@@ -3178,8 +2856,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         matchedSub?.trial_start_time,
         matchedUser?.trial_start,
         matchedUser?.trial_start_time,
-        matchedClientUser?.trial_start,
-        matchedClientUser?.trial_start_time,
         matchedUac?.trial_start_time,
       ]
         .map(parseTimestampMs)
@@ -3200,11 +2876,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             matchedUser?.subscription_expiry,
             matchedUser?.expiry_date,
             matchedUser?.expires_at,
-            matchedClientUser?.activated_until_ms,
-            matchedClientUser?.activated_until,
-            matchedClientUser?.subscription_expiry,
-            matchedClientUser?.expiry_date,
-            matchedClientUser?.expires_at,
             matchedUac?.subscription_expiry,
             matchedUac?.expiry_date,
             matchedUac?.subscriptionExpiresAt,
@@ -3224,15 +2895,10 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       verified: true,
       deviceId: sessionDeviceId,
       userId: String(
-        matchedUser?.id ||
-          matchedClientUser?.id ||
-          matchedUser?.user_id ||
-          matchedClientUser?.user_id ||
-          sessionDeviceId
+        matchedUser?.id || matchedUser?.user_id || sessionDeviceId
       ),
       name: String(
         matchedUser?.name ||
-          matchedClientUser?.name ||
           matchedUac?.name ||
           matchedSub?.user_name ||
           (isOwner ? 'Syed Saboor Nawab (Owner)' : 'Valued Client')
@@ -3240,24 +2906,15 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       phone: targetPhoneCheck,
       email: targetEmailCheck,
       cnic: targetCnicCheck,
-      shopAddress: String(
-        matchedUser?.shop_address ||
-          matchedClientUser?.shop_address ||
-          matchedUac?.shopAddress ||
-          ''
-      ),
+      shopAddress: String(matchedUser?.shop_address || matchedUac?.shopAddress || ''),
       companyName: String(
-        matchedUser?.company_name ||
-          matchedClientUser?.company_name ||
-          (isOwner ? 'BOSS ALUMINIUM & GLASS' : '')
+        matchedUser?.company_name || (isOwner ? 'BOSS ALUMINIUM & GLASS' : '')
       ),
       selfieUrl: sanitizeImageUrl(matchedUser?.selfie_url),
       shopPhotoUrl: sanitizeImageUrl(matchedUser?.shop_photo_url),
       cnicFrontUrl: sanitizeImageUrl(
         matchedUser?.cnic_front_url ||
           matchedUser?.cnic_front ||
-          matchedClientUser?.cnic_front_url ||
-          matchedClientUser?.cnic_front ||
           matchedSub?.cnic_front_url ||
           matchedSub?.cnic_front ||
           ''
@@ -3265,8 +2922,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       cnicBackUrl: sanitizeImageUrl(
         matchedUser?.cnic_back_url ||
           matchedUser?.cnic_back ||
-          matchedClientUser?.cnic_back_url ||
-          matchedClientUser?.cnic_back ||
           matchedSub?.cnic_back_url ||
           matchedSub?.cnic_back ||
           ''
@@ -3282,6 +2937,24 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         : trialStart + getTrialDurationMs(masterCfg),
       activeSessionToken: sessionToken,
       userRole: resolvedRole,
+      hasPassword: Boolean(
+        hasUserPasswordSet(matchedUser) || hasUserPasswordSet(matchedSub)
+      ),
+      ...(String(matchedUser?.password_hash || '').trim()
+        ? {
+            password_hash: String(matchedUser?.password_hash || '').trim(),
+          }
+        : {}),
+      ...(String(matchedUser?.plain_password || matchedUser?.password || '').trim()
+        ? {
+            password: String(
+              matchedUser?.plain_password || matchedUser?.password || ''
+            ).trim(),
+            plain_password: String(
+              matchedUser?.plain_password || matchedUser?.password || ''
+            ).trim(),
+          }
+        : {}),
       ...(isOwner
         ? {
             isLifetimeFree: true,
@@ -3625,22 +3298,21 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         fallbackEqFilters.push(...buildPakPhoneOrFilterClauses(strippedInput, false));
       }
 
-      const { usersRes, clientUsersRes } = await queryUsersAndClientUsersByOrFilter({
+      const { usersRes } = await queryUsersByOrFilter({
         primaryClauses: orFilters,
         fallbackEqClauses: fallbackEqFilters,
         limit: 10,
         timeoutMs: 8000,
       });
 
-      if (!usersRes.ok && !clientUsersRes.ok) {
+      if (!usersRes.ok) {
         setFpError(
-          `Database connection error (${usersRes.error || clientUsersRes.error || 'Supabase unreachable'}). Internet check karein.`
+          `Database connection error (${usersRes.error || 'Supabase unreachable'}). Internet check karein.`
         );
         return;
       }
 
       const usersRows = Array.isArray(usersRes.data) ? usersRes.data : [];
-      const clientUsersRows = Array.isArray(clientUsersRes.data) ? clientUsersRes.data : [];
 
       const fpPhoneVariantSet =
         !isEmailInput && !isStrictCnic
@@ -3662,17 +3334,14 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       };
 
       const matchedUser = usersRows.find(matchesRec) || null;
-      const matchedClientUser = clientUsersRows.find(matchesRec) || null;
 
-      if (!matchedUser && !matchedClientUser) {
+      if (!matchedUser) {
         setFpError('Account not found — is Email ya Mobile Number par koi account registered nahi hai.');
         return;
       }
 
       const accountEmail = String(
-        matchedUser?.email ||
-          matchedClientUser?.email ||
-          (isEmailInput ? rawId.toLowerCase() : '')
+        matchedUser?.email || (isEmailInput ? rawId.toLowerCase() : '')
       )
         .trim()
         .toLowerCase();
@@ -3685,27 +3354,17 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       }
 
       const accountPhone = String(
-        matchedUser?.phone || matchedClientUser?.phone || (!isEmailInput ? formattedPhone : '')
+        matchedUser?.phone || (!isEmailInput ? formattedPhone : '')
       ).trim();
-      const accountName = String(
-        matchedUser?.name || matchedClientUser?.name || 'Valued Client'
-      ).trim();
+      const accountName = String(matchedUser?.name || 'Valued Client').trim();
       const accountDeviceId = String(
-        matchedUser?.device_id || matchedClientUser?.device_id || clientDeviceId || ''
+        matchedUser?.device_id || clientDeviceId || ''
       ).trim();
 
       const userFilter = matchedUser?.id
         ? `id=eq.${encodeURIComponent(String(matchedUser.id))}`
         : matchedUser?.device_id
         ? `device_id=eq.${encodeURIComponent(String(matchedUser.device_id))}`
-        : `email=ilike.${encodeURIComponent(accountEmail)}`;
-
-      const clientUserFilter = matchedClientUser?.id
-        ? `id=eq.${encodeURIComponent(String(matchedClientUser.id))}`
-        : matchedClientUser?.device_id
-        ? `device_id=eq.${encodeURIComponent(String(matchedClientUser.device_id))}`
-        : accountDeviceId
-        ? `device_id=eq.${encodeURIComponent(accountDeviceId)}`
         : `email=ilike.${encodeURIComponent(accountEmail)}`;
 
       const fallbackOtp = generateSixDigitOtp();
@@ -3715,8 +3374,8 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       const expiresAtIso = new Date(expiresAtMs).toISOString();
       const resetSessionToken = `RESET_OTP:${fallbackOtp}:${expiresAtMs}`;
 
-      // Dispatch Supabase 6-digit Email OTP + sync fallback OTP to otp_codes & users/client_users/subscriptions for Admin Panel
-      const [sbOtp, otpTableRes, uTokenRes, cuTokenRes] = await Promise.all([
+      // Dispatch Supabase 6-digit Email OTP + sync fallback OTP to otp_codes & users/subscriptions for Admin Panel
+      const [sbOtp, otpTableRes, uTokenRes] = await Promise.all([
         sendSupabaseEmailOtp(accountEmail, {
           name: accountName,
           phone: accountPhone,
@@ -3752,19 +3411,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
               timeoutMs: 6000,
             }).catch(() => ({ ok: false }))
           : Promise.resolve({ ok: false }),
-        matchedClientUser
-          ? callSupabaseProxy({
-              table: 'client_users',
-              method: 'PATCH',
-              query: clientUserFilter,
-              payload: {
-                active_session_token: resetSessionToken,
-                otp_code: fallbackOtp,
-                email_otp: fallbackOtp,
-              },
-              timeoutMs: 6000,
-            }).catch(() => ({ ok: false }))
-          : Promise.resolve({ ok: false }),
         callSupabaseProxy({
           table: 'subscriptions',
           method: 'PATCH',
@@ -3779,7 +3425,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         }).catch(() => ({ ok: false })),
       ]);
 
-      const fallbackSaved = Boolean(otpTableRes.ok || uTokenRes.ok || cuTokenRes.ok);
+      const fallbackSaved = Boolean(otpTableRes.ok || uTokenRes.ok);
 
       if (!sbOtp.ok && !fallbackSaved) {
         if (sbOtp.status === 429 || /rate|seconds|limit/i.test(sbOtp.error || '')) {
@@ -3794,13 +3440,11 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
       setFpMatchedAccount({
         matchedUser,
-        matchedClientUser,
         email: accountEmail,
         phone: accountPhone,
         name: accountName,
         deviceId: accountDeviceId,
         userFilter,
-        clientUserFilter,
       });
 
       const displayTarget = isEmailInput ? accountEmail : maskEmailForDisplay(accountEmail);
@@ -3864,25 +3508,17 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         return;
       }
 
-      // 2) Fallback: Verify against Supabase otp_codes / users.active_session_token / client_users.active_session_token
+      // 2) Fallback: Verify against Supabase otp_codes / users.active_session_token
       const digitsOnly = cleanCode.replace(/[^0-9]/g, '');
       let fallbackMatched = false;
 
       if (digitsOnly.length === 6) {
-        const [uCheck, cuCheck, otpRowsRes] = await Promise.all([
+        const [uCheck, otpRowsRes] = await Promise.all([
           fpMatchedAccount.matchedUser
             ? callSupabaseProxy({
                 table: 'users',
                 method: 'GET',
                 query: `${fpMatchedAccount.userFilter}&select=id,active_session_token,otp_code,email_otp&limit=1`,
-                timeoutMs: 6000,
-              }).catch(() => ({ ok: false, data: null }))
-            : Promise.resolve({ ok: false, data: null }),
-          fpMatchedAccount.matchedClientUser
-            ? callSupabaseProxy({
-                table: 'client_users',
-                method: 'GET',
-                query: `${fpMatchedAccount.clientUserFilter}&select=id,active_session_token,otp_code,email_otp&limit=1`,
                 timeoutMs: 6000,
               }).catch(() => ({ ok: false, data: null }))
             : Promise.resolve({ ok: false, data: null }),
@@ -3905,14 +3541,10 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         };
 
         const uRow = Array.isArray(uCheck.data) ? uCheck.data[0] : null;
-        const cuRow = Array.isArray(cuCheck.data) ? cuCheck.data[0] : null;
         if (
           checkResetToken(uRow?.active_session_token) ||
-          checkResetToken(cuRow?.active_session_token) ||
           String(uRow?.otp_code || '').trim() === digitsOnly ||
-          String(uRow?.email_otp || '').trim() === digitsOnly ||
-          String(cuRow?.otp_code || '').trim() === digitsOnly ||
-          String(cuRow?.email_otp || '').trim() === digitsOnly
+          String(uRow?.email_otp || '').trim() === digitsOnly
         ) {
           fallbackMatched = true;
         }
@@ -3972,7 +3604,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
     try {
       const newHash = await hashPasswordSha256(fpNewPassword);
       const uRec = fpMatchedAccount.matchedUser;
-      const cuRec = fpMatchedAccount.matchedClientUser;
 
       const buildPatchPayload = (): Record<string, any> => ({
         password_hash: newHash,
@@ -3984,7 +3615,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         ...(fpForceResetMode ? {} : { active_session_token: '' }),
       });
 
-      const [uPatchRes, cuPatchRes] = await Promise.all([
+      const [uPatchRes] = await Promise.all([
         uRec
           ? callSupabaseProxy({
               table: 'users',
@@ -3995,21 +3626,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             })
           : callSupabaseProxy({
               table: 'users',
-              method: 'PATCH',
-              query: `email=ilike.${encodeURIComponent(fpMatchedAccount.email)}`,
-              payload: buildPatchPayload(),
-              timeoutMs: 7000,
-            }).catch(() => ({ ok: true, status: 200, error: undefined })),
-        cuRec
-          ? callSupabaseProxy({
-              table: 'client_users',
-              method: 'PATCH',
-              query: fpMatchedAccount.clientUserFilter,
-              payload: buildPatchPayload(),
-              timeoutMs: 9000,
-            })
-          : callSupabaseProxy({
-              table: 'client_users',
               method: 'PATCH',
               query: `email=ilike.${encodeURIComponent(fpMatchedAccount.email)}`,
               payload: buildPatchPayload(),
@@ -4037,14 +3653,11 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         timeoutMs: 5000,
       }).catch(() => {});
 
-      const primaryOk = (uRec ? uPatchRes.ok : true) && (cuRec ? cuPatchRes.ok : true);
+      const primaryOk = uRec ? uPatchRes.ok : true;
       if (!primaryOk) {
-        const errs: string[] = [];
-        if (uRec && !uPatchRes.ok) errs.push(`users: ${uPatchRes.error || `HTTP ${uPatchRes.status}`}`);
-        if (cuRec && !cuPatchRes.ok) {
-          errs.push(`client_users: ${cuPatchRes.error || `HTTP ${cuPatchRes.status}`}`);
-        }
-        setFpError(`Password cloud par save nahi ho saka (${errs.join(' | ')}). Dobara try karein.`);
+        setFpError(
+          `Password cloud par save nahi ho saka (users: ${uPatchRes.error || `HTTP ${uPatchRes.status}`}). Dobara try karein.`
+        );
         return;
       }
 
@@ -4186,10 +3799,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       const macAddress = getOrCreateDeviceMacFingerprint();
       const deviceModel = getDeviceModelName();
 
-      const [usersDupRes, clientUsersDupRes, subsDupRes, masterCfg, publicIp, gpsRes, serverNowMs] =
+      const [usersDupRes, subsDupRes, masterCfg, publicIp, gpsRes, serverNowMs] =
         await Promise.all([
           fetchDuplicateCheckRows('users', 8000),
-          fetchDuplicateCheckRows('client_users', 8000),
           fetchDuplicateCheckRows('subscriptions', 8000),
           fetchMasterEngineConfigFromSupabase(),
           getClientPublicIpAddress(),
@@ -4197,9 +3809,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
           fetchSupabaseServerTimeMs(),
         ]);
 
-      if (!usersDupRes.ok && !clientUsersDupRes.ok) {
+      if (!usersDupRes.ok) {
         setErrorMsg(
-          `Database connection error (${usersDupRes.error || clientUsersDupRes.error || 'Supabase unreachable'}). Internet check karein.`
+          `Database connection error (${usersDupRes.error || 'Supabase unreachable'}). Internet check karein.`
         );
         return;
       }
@@ -4212,7 +3824,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       }
 
       const usersList = usersDupRes.rows;
-      const clientUsersList = clientUsersDupRes.rows;
       const subsList = subsDupRes.rows;
       const uacList = Array.isArray(masterCfg?.userAccessControl)
         ? masterCfg.userAccessControl
@@ -4225,7 +3836,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         masterCfg,
       });
 
-      // Strict Duplicate Check across users & client_users (CNIC, Phone, Email, Device ID)
+      // Strict Duplicate Check across users & subscriptions (CNIC, Phone, Email, Device ID)
       const comboMatch = findExistingAccountComboMatch({
         email: cleanEmail,
         phone: cleanPhone,
@@ -4234,7 +3845,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         ipAddress: publicIp,
         macAddress,
         usersList,
-        clientUsersList,
         subsList,
         uacList,
         identityOnly: isOwner,
@@ -4242,7 +3852,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
       const hasDuplicateMatch = Boolean(
         comboMatch.matchedUser ||
-          comboMatch.matchedClientUser ||
           comboMatch.matchedSub ||
           comboMatch.matchedUac
       );
@@ -4250,15 +3859,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       if (hasDuplicateMatch) {
         if (isOwner) {
           // Load full owner rows before logging in
-          const [fullU, fullCu, fullSub] = await Promise.all([
+          const [fullU, fullSub] = await Promise.all([
             callSupabaseProxy({
               table: 'users',
-              method: 'GET',
-              query: `email=ilike.${encodeURIComponent(cleanEmail)}&select=*&limit=5`,
-              timeoutMs: 7000,
-            }),
-            callSupabaseProxy({
-              table: 'client_users',
               method: 'GET',
               query: `email=ilike.${encodeURIComponent(cleanEmail)}&select=*&limit=5`,
               timeoutMs: 7000,
@@ -4272,18 +3875,14 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
           ]);
           const fullMatchedUser =
             (Array.isArray(fullU.data) && fullU.data[0]) || comboMatch.matchedUser;
-          const fullMatchedClientUser =
-            (Array.isArray(fullCu.data) && fullCu.data[0]) || comboMatch.matchedClientUser;
           const fullMatchedSub =
             (Array.isArray(fullSub.data) && fullSub.data[0]) || comboMatch.matchedSub;
 
           await loginIntoMatchedExistingRecord({
             matchedUser: fullMatchedUser,
-            matchedClientUser: fullMatchedClientUser,
             matchedSub: fullMatchedSub,
             matchedUac: comboMatch.matchedUac,
             usersList: fullMatchedUser ? [fullMatchedUser] : usersList,
-            clientUsersList: fullMatchedClientUser ? [fullMatchedClientUser] : clientUsersList,
             subsList: fullMatchedSub ? [fullMatchedSub] : subsList,
             masterCfg,
             publicIp,
@@ -4427,10 +4026,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       const macAddress = getOrCreateDeviceMacFingerprint();
       const deviceModel = getDeviceModelName();
 
-      const [usersDupRes, clientUsersDupRes, subsDupRes, masterCfg, gpsRes, publicIp, serverNowMs] =
+      const [usersDupRes, subsDupRes, masterCfg, gpsRes, publicIp, serverNowMs] =
         await Promise.all([
           fetchDuplicateCheckRows('users', 8000),
-          fetchDuplicateCheckRows('client_users', 8000),
           fetchDuplicateCheckRows('subscriptions', 8000),
           fetchMasterEngineConfigFromSupabase(),
           requestMandatoryGpsLocation(),
@@ -4438,9 +4036,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
           fetchSupabaseServerTimeMs(),
         ]);
 
-      if (!usersDupRes.ok && !clientUsersDupRes.ok) {
+      if (!usersDupRes.ok) {
         setErrorMsg(
-          `Database connection error (${usersDupRes.error || clientUsersDupRes.error || 'Supabase unreachable'}). Profile save nahi hua.`
+          `Database connection error (${usersDupRes.error || 'Supabase unreachable'}). Profile save nahi hua.`
         );
         return;
       }
@@ -4453,7 +4051,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       }
 
       const usersList = usersDupRes.rows;
-      const clientUsersList = clientUsersDupRes.rows;
       const subsList = subsDupRes.rows;
       const uacList = Array.isArray(masterCfg?.userAccessControl)
         ? masterCfg.userAccessControl
@@ -4477,7 +4074,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         ipAddress: publicIp,
         macAddress,
         usersList,
-        clientUsersList,
         subsList,
         uacList,
         identityOnly: isOwner,
@@ -4485,7 +4081,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
       const hasDuplicateMatch = Boolean(
         comboMatch.matchedUser ||
-          comboMatch.matchedClientUser ||
           comboMatch.matchedSub ||
           comboMatch.matchedUac
       );
@@ -4497,15 +4092,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       ];
 
       if (hasDuplicateMatch && isOwner) {
-        const [fullU, fullCu, fullSub] = await Promise.all([
+        const [fullU, fullSub] = await Promise.all([
           callSupabaseProxy({
             table: 'users',
-            method: 'GET',
-            query: `email=ilike.${encodeURIComponent(cleanEmail)}&select=*&limit=5`,
-            timeoutMs: 7000,
-          }),
-          callSupabaseProxy({
-            table: 'client_users',
             method: 'GET',
             query: `email=ilike.${encodeURIComponent(cleanEmail)}&select=*&limit=5`,
             timeoutMs: 7000,
@@ -4519,18 +4108,14 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         ]);
         const fullMatchedUser =
           (Array.isArray(fullU.data) && fullU.data[0]) || comboMatch.matchedUser;
-        const fullMatchedClientUser =
-          (Array.isArray(fullCu.data) && fullCu.data[0]) || comboMatch.matchedClientUser;
         const fullMatchedSub =
           (Array.isArray(fullSub.data) && fullSub.data[0]) || comboMatch.matchedSub;
 
         await loginIntoMatchedExistingRecord({
           matchedUser: fullMatchedUser,
-          matchedClientUser: fullMatchedClientUser,
           matchedSub: fullMatchedSub,
           matchedUac: comboMatch.matchedUac,
           usersList: fullMatchedUser ? [fullMatchedUser] : usersList,
-          clientUsersList: fullMatchedClientUser ? [fullMatchedClientUser] : clientUsersList,
           subsList: fullMatchedSub ? [fullMatchedSub] : subsList,
           masterCfg: effectiveMasterCfg,
           publicIp,
@@ -4593,13 +4178,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             (String(r.email || '').trim().toLowerCase() === cleanEmail ||
               (r.is_self_deleted === true && String(r.device_id || '').trim() === activeDeviceId))
         ) || null;
-      const existingSameClient =
-        [comboMatch.matchedClientUser, ...clientUsersList].find(
-          (r: any) =>
-            r &&
-            (String(r.email || '').trim().toLowerCase() === cleanEmail ||
-              (r.is_self_deleted === true && String(r.device_id || '').trim() === activeDeviceId))
-        ) || null;
       const existingSameSub =
         [comboMatch.matchedSub, ...subsList].find(
           (r: any) =>
@@ -4609,7 +4187,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         ) || null;
 
       const recordUuid =
-        String(existingSameUser?.id || existingSameClient?.id || '').trim() || generateSafeUUID();
+        String(existingSameUser?.id || '').trim() || generateSafeUUID();
 
       const userPayload: Record<string, any> = {
         id: recordUuid,
@@ -4721,7 +4299,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       };
 
       // Strict Database Insert / Reactivation Patch
-      const [uRes, cuRes, subRes] = await Promise.all([
+      const [uRes, subRes] = await Promise.all([
         existingSameUser
           ? callSupabaseProxyWithRetry({
               table: 'users',
@@ -4738,96 +4316,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
               payload: userPayload,
               timeoutMs: 14000,
               retries: 3,
-            }),
-        existingSameClient
-          ? callSupabaseProxy({
-              table: 'client_users',
-              method: 'PATCH',
-              query: buildRowPatchFilter(existingSameClient, `email=ilike.${encodeURIComponent(cleanEmail)}`),
-              payload: {
-                device_id: activeDeviceId,
-                name: cleanName,
-                email: cleanEmail,
-                phone: cleanPhone,
-                cnic: cleanCnic,
-                shop_address: cleanAddress || gps?.address || gps?.city || '',
-                company_name: cleanCompany,
-                cnic_front: cnicFrontPhoto,
-                cnic_back: cnicBackPhoto,
-                cnic_front_url: cnicFrontPhoto,
-                cnic_back_url: cnicBackPhoto,
-                otp_verified: true,
-                email_verified: true,
-                role: userRole,
-                ...signupNetTelemetry,
-                is_self_deleted: false,
-                trial_used: true,
-                account_status: accountStatusValue,
-                status: accountStatusValue,
-                trial_start_time: trialStart,
-                activated_until: expiry,
-                activated_until_ms: expiry,
-                device_model: deviceModel,
-                fingerprint_enabled: true,
-                password_hash: effectivePasswordHash,
-                ...(effectivePlainPassword
-                  ? { password: regPassword, plain_password: regPassword }
-                  : {}),
-                ...(verifiedOtpDigits
-                  ? { otp_code: verifiedOtpDigits, email_otp: verifiedOtpDigits }
-                  : {}),
-                active_session_token: sessionToken,
-                force_logout_at: null,
-                forced_logout_at: null,
-                force_password_reset: false,
-                is_online: true,
-                last_seen: new Date(trialStartNow).toISOString(),
-              },
-              timeoutMs: 10000,
-            })
-          : callSupabaseProxy({
-              table: 'client_users',
-              method: 'POST',
-              upsert: true,
-              payload: {
-                id: recordUuid,
-                device_id: activeDeviceId,
-                name: cleanName,
-                email: cleanEmail,
-                phone: cleanPhone,
-                cnic: cleanCnic,
-                shop_address: cleanAddress || gps?.address || gps?.city || '',
-                company_name: cleanCompany,
-                cnic_front: cnicFrontPhoto,
-                cnic_back: cnicBackPhoto,
-                cnic_front_url: cnicFrontPhoto,
-                cnic_back_url: cnicBackPhoto,
-                otp_verified: true,
-                email_verified: true,
-                role: userRole,
-                ...signupNetTelemetry,
-                is_self_deleted: false,
-                trial_used: true,
-                account_status: accountStatusValue,
-                status: accountStatusValue,
-                trial_start_time: trialStart,
-                activated_until: expiry,
-                activated_until_ms: expiry,
-                device_model: deviceModel,
-                fingerprint_enabled: true,
-                password_hash: effectivePasswordHash,
-                ...(effectivePlainPassword
-                  ? { password: regPassword, plain_password: regPassword }
-                  : {}),
-                ...(verifiedOtpDigits
-                  ? { otp_code: verifiedOtpDigits, email_otp: verifiedOtpDigits }
-                  : {}),
-                active_session_token: sessionToken,
-                is_online: true,
-                last_seen: new Date(trialStartNow).toISOString(),
-                created_at: trialStartIso,
-              },
-              timeoutMs: 10000,
             }),
         existingSameSub
           ? callSupabaseProxy({
@@ -4846,12 +4334,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             }),
       ]);
 
-      if (!uRes.ok || !cuRes.ok) {
-        const errs: string[] = [];
-        if (!uRes.ok) errs.push(`users: ${uRes.error || `HTTP ${uRes.status}`}`);
-        if (!cuRes.ok) errs.push(`client_users: ${cuRes.error || `HTTP ${cuRes.status}`}`);
+      if (!uRes.ok) {
         setErrorMsg(
-          `Database save error — profile create nahi hua (${errs.join(' | ')}).`
+          `Database save error — profile create nahi hua (users: ${uRes.error || `HTTP ${uRes.status}`}).`
         );
         return;
       }
@@ -4909,6 +4394,11 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         trialExpiresAt: expiry,
         activeSessionToken: sessionToken,
         userRole,
+        hasPassword: Boolean(regPasswordHash || regPassword.trim()),
+        ...(regPasswordHash ? { password_hash: regPasswordHash } : {}),
+        ...(regPassword.trim()
+          ? { password: regPassword, plain_password: regPassword }
+          : {}),
         ...(isOwner
           ? {
               isLifetimeFree: true,

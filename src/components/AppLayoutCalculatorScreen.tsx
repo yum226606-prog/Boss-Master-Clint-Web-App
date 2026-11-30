@@ -66,6 +66,7 @@ import bossLetterheadCleanImg from '../assets/images/boss_letterhead_bg_17917410
 import {
   BossUserRole,
   ClientAuthSession,
+  computeRemainingSubscriptionDays,
   isOwnerIdentity,
   isValidImageSrc,
   loadCachedMasterEngineConfig,
@@ -148,6 +149,7 @@ import {
 } from '../utils/rateListScanner';
 import { Capacitor } from '@capacitor/core';
 import {
+  canvasesToPdfBlob,
   canvasToPdfBlob,
   downloadBlobFile,
   shareOrDownloadFile,
@@ -285,6 +287,7 @@ interface AppLayoutCalculatorScreenProps {
     lastSyncedAt: number | null;
   };
   authSession?: ClientAuthSession | null;
+  onUpdateAuthSession?: (session: ClientAuthSession) => void;
   onLogout?: () => void;
   onAccountDeletedLogout?: () => void;
   onSyncFromSupabase?: (options?: {
@@ -435,6 +438,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
     isSyncingCloud = false,
     cloudAccessInfo,
     authSession = null,
+    onUpdateAuthSession,
     onLogout,
     onAccountDeletedLogout = onLogout || (() => {}),
     onSyncFromSupabase,
@@ -615,6 +619,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
   const [printPreviewState, setPrintPreviewState] = useState<{
     title: string;
     previewImageUrl: string;
+    previewImageUrls: string[];
     pdfUrl: string;
     fileName: string;
     pngFileName: string;
@@ -1469,14 +1474,663 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
     });
   };
 
-  // High-Resolution Canvas Builder for Quotation & All Charts (used for both PNG & PDF)
+  // High-Resolution A4 Multi-Page Canvas Builder for Quotation & All Charts (used for PNG, PDF & Print)
   const buildChartExportCanvas = async (
     chartType: 'CUTTING' | 'LENGTH' | 'GLASS' | 'QUOTATION'
-  ): Promise<{ canvas: HTMLCanvasElement; title: string } | null> => {
+  ): Promise<{
+    canvas: HTMLCanvasElement;
+    pageCanvases: HTMLCanvasElement[];
+    title: string;
+  } | null> => {
     const loadImg = loadExportImageSafe;
+    const width = 1100;
+    const a4PageHeight = 1556; // Exact 210:297 A4 Portrait aspect ratio (1100 * 297 / 210)
+    const headerBottomY = 142;
+    const footerTopY = a4PageHeight - 76;
+    const maxContentBottomY = a4PageHeight - 92;
 
+    const logoImg = await loadImg(activeShopLogoUrl);
+    let bgImg: HTMLImageElement | null = null;
+    if (layoutConfig.showLetterheadBackground && safeLetterheadBgUrl) {
+      bgImg = await loadImg(safeLetterheadBgUrl);
+      if (!bgImg && safeLetterheadBgUrl !== bossLetterheadCleanImg) {
+        bgImg = await loadImg(bossLetterheadCleanImg);
+      }
+    }
+
+    const renderA4PageShell = (
+      ctx: CanvasRenderingContext2D,
+      pageNum: number,
+      totalPages: number,
+      docTitle: string
+    ) => {
+      // Base dark sheet fill
+      ctx.fillStyle = '#0D1118';
+      ctx.fillRect(0, 0, width, a4PageHeight);
+
+      // Subtle centered non-stretched background watermark strictly inside content body (never overlapping header)
+      if (bgImg) {
+        ctx.save();
+        const rawOpacityPct = layoutConfig.watermarkOpacity ?? 7;
+        const subtleAlpha =
+          rawOpacityPct > 15 ? 0.07 : Math.min(0.12, Math.max(0.03, rawOpacityPct / 100));
+        ctx.globalAlpha = subtleAlpha;
+        const bodyTop = headerBottomY + 12;
+        const bodyBottom = footerTopY - 12;
+        const bodyW = width - 120;
+        const bodyH = bodyBottom - bodyTop;
+        const iw = bgImg.naturalWidth || bgImg.width || bodyW;
+        const ih = bgImg.naturalHeight || bgImg.height || bodyH;
+        const scale = Math.min(bodyW / iw, bodyH / ih);
+        const dw = iw * scale;
+        const dh = ih * scale;
+        const dx = (width - dw) / 2;
+        const dy = bodyTop + (bodyH - dh) / 2;
+        ctx.drawImage(bgImg, dx, dy, dw, dh);
+        ctx.restore();
+      }
+
+      // Solid opaque top letterhead band so header text is 100% crisp and never overlapped by watermark/crest
+      ctx.fillStyle = '#0B101A';
+      ctx.fillRect(18, 18, width - 36, headerBottomY - 18);
+
+      // Outer Gold A4 Border
+      ctx.strokeStyle = '#F5B738';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(16, 16, width - 32, a4PageHeight - 32);
+
+      // Left Shop Logo Badge
+      if (logoImg) {
+        const bx = 38;
+        const by = 32;
+        const bs = 84;
+        const r = 14;
+        const drawBadgePath = () => {
+          ctx.beginPath();
+          ctx.moveTo(bx + r, by);
+          ctx.lineTo(bx + bs - r, by);
+          ctx.quadraticCurveTo(bx + bs, by, bx + bs, by + r);
+          ctx.lineTo(bx + bs, by + bs - r);
+          ctx.quadraticCurveTo(bx + bs, by + bs, bx + bs - r, by + bs);
+          ctx.lineTo(bx + r, by + bs);
+          ctx.quadraticCurveTo(bx, by + bs, bx, by + bs - r);
+          ctx.lineTo(bx, by + r);
+          ctx.quadraticCurveTo(bx, by, bx + r, by);
+          ctx.closePath();
+        };
+        ctx.save();
+        drawBadgePath();
+        ctx.fillStyle = '#0C0F14';
+        ctx.fill();
+        ctx.clip();
+        const pad = 6;
+        const iw = logoImg.naturalWidth || logoImg.width || bs;
+        const ih = logoImg.naturalHeight || logoImg.height || bs;
+        const scale = Math.min((bs - pad * 2) / iw, (bs - pad * 2) / ih);
+        const dw = iw * scale;
+        const dh = ih * scale;
+        ctx.drawImage(logoImg, bx + (bs - dw) / 2, by + (bs - dh) / 2, dw, dh);
+        ctx.restore();
+        ctx.strokeStyle = '#F5B738';
+        ctx.lineWidth = 3;
+        drawBadgePath();
+        ctx.stroke();
+      }
+
+      // Left Column Company Info (strictly bounded to x=138..610)
+      ctx.fillStyle = '#F5B738';
+      ctx.font = 'bold 25px sans-serif';
+      drawTruncatedText(ctx, companyName || 'BOSS ALUMINIUM & GLASS', 138, 60, 470);
+      ctx.fillStyle = '#FDE68A';
+      ctx.font = '600 13.5px sans-serif';
+      drawTruncatedText(ctx, companyTagline || 'STRONGER · SMARTER · BETTER', 138, 86, 470);
+      ctx.fillStyle = '#CBD5E1';
+      ctx.font = '12.5px sans-serif';
+      drawTruncatedText(
+        ctx,
+        `Phone: ${companyPhone} · ${companyAddress}${companyNtn?.trim() ? ` · NTN: ${companyNtn.trim()}` : ''}`,
+        138,
+        112,
+        470
+      );
+
+      // Right Column Quotation Header & Meta (strictly bounded to x=620..1060, no overlap)
+      ctx.fillStyle = '#F5B738';
+      ctx.font = 'bold 17px monospace';
+      drawTruncatedText(ctx, `${docTitle}`, width - 40, 56, 435, 'right');
+
+      ctx.fillStyle = '#FDE68A';
+      ctx.font = 'bold 12.5px monospace';
+      drawTruncatedText(
+        ctx,
+        `${quoteRefNumber} · Page ${pageNum} of ${totalPages}`,
+        width - 40,
+        80,
+        435,
+        'right'
+      );
+
+      ctx.fillStyle = '#E2E8F0';
+      ctx.font = '12.5px monospace';
+      drawTruncatedText(
+        ctx,
+        `Date: ${new Date().toLocaleDateString('en-GB')}${
+          rateListEffectiveDate ? ` · Rates W.E.F: ${rateListEffectiveDate}` : ''
+        }`,
+        width - 40,
+        102,
+        435,
+        'right'
+      );
+      drawTruncatedText(
+        ctx,
+        `Customer: ${customerName || 'Valued Client'}${customerPhone ? ` (${customerPhone})` : ''}`,
+        width - 40,
+        124,
+        435,
+        'right'
+      );
+
+      // Header bottom divider
+      ctx.strokeStyle = '#F5B738';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(36, headerBottomY);
+      ctx.lineTo(width - 36, headerBottomY);
+      ctx.stroke();
+
+      // Customer & Spec Summary Strip on every page (y=152..190)
+      ctx.fillStyle = '#111622';
+      ctx.fillRect(36, 152, width - 72, 38);
+      ctx.strokeStyle = 'rgba(100, 116, 139, 0.7)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(36, 152, width - 72, 38);
+
+      ctx.fillStyle = '#E2E8F0';
+      ctx.font = '13px sans-serif';
+      drawTruncatedText(
+        ctx,
+        `Customer: ${customerName || 'Valued Client'}${customerPhone ? ` (${customerPhone})` : ''}`,
+        50,
+        176,
+        470,
+        'left'
+      );
+      ctx.fillStyle = '#FDE68A';
+      ctx.font = 'bold 12.5px monospace';
+      drawTruncatedText(
+        ctx,
+        `Color: ${normalizeOfficialColor(ctxColor)} · Gauge: ${formatGaugeLabel(ctxGauge)} · Frame: ${ctxFrameType}`,
+        width - 50,
+        176,
+        500,
+        'right'
+      );
+
+      // Footer Bar
+      ctx.fillStyle = '#0B101A';
+      ctx.fillRect(18, footerTopY, width - 36, a4PageHeight - 18 - footerTopY);
+      ctx.strokeStyle = 'rgba(245, 183, 56, 0.45)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(36, footerTopY);
+      ctx.lineTo(width - 36, footerTopY);
+      ctx.stroke();
+
+      if (pageNum === totalPages) {
+        ctx.fillStyle = '#94A3B8';
+        ctx.font = '12px sans-serif';
+        drawTruncatedText(
+          ctx,
+          `Terms & Conditions: ${layoutConfig.quotationFooterTerms || ''}`,
+          40,
+          a4PageHeight - 40,
+          width - 310,
+          'left'
+        );
+        ctx.fillStyle = '#FDE68A';
+        ctx.font = 'bold 12px sans-serif';
+        drawTruncatedText(
+          ctx,
+          layoutConfig.quotationSignatureLabel || 'Authorized Signature',
+          width - 40,
+          a4PageHeight - 40,
+          250,
+          'right'
+        );
+      } else {
+        ctx.fillStyle = '#94A3B8';
+        ctx.font = '12px sans-serif';
+        drawTruncatedText(
+          ctx,
+          `Continued on Page ${pageNum + 1} of ${totalPages}...`,
+          40,
+          a4PageHeight - 40,
+          620,
+          'left'
+        );
+        ctx.fillStyle = '#F5B738';
+        ctx.font = 'bold 12px monospace';
+        drawTruncatedText(
+          ctx,
+          `Page ${pageNum} of ${totalPages}`,
+          width - 40,
+          a4PageHeight - 40,
+          200,
+          'right'
+        );
+      }
+    };
+
+    const stitchCanvasesVertical = (pages: HTMLCanvasElement[]): HTMLCanvasElement => {
+      if (pages.length === 1) return pages[0];
+      const gap = 24;
+      const totalH = pages.reduce((sum, c) => sum + c.height, 0) + gap * (pages.length - 1);
+      const composite = document.createElement('canvas');
+      composite.width = width;
+      composite.height = totalH;
+      const cCtx = composite.getContext('2d');
+      if (cCtx) {
+        cCtx.fillStyle = '#05070B';
+        cCtx.fillRect(0, 0, width, totalH);
+        let offsetY = 0;
+        for (const pg of pages) {
+          cCtx.drawImage(pg, 0, offsetY);
+          offsetY += pg.height + gap;
+        }
+      }
+      return composite;
+    };
+
+    if (chartType === 'QUOTATION') {
+      const title = 'OFFICIAL QUOTATION';
+
+      // Build structured Project Item entries
+      const itemEntries: { col1: string; col2: string; col3: string }[] = [];
+      windows.forEach((w, idx) => {
+        itemEntries.push({
+          col1: `Window #${idx + 1} (${w.panelCount || 2}-Panel ${w.frameType})`,
+          col2: `${formatDim(w.width, measurementUnit)} × ${formatDim(w.height, measurementUnit)} · ${formatGaugeLabel(w.sectionGauge)}`,
+          col3: `Qty: ${w.qty || 1}`,
+        });
+      });
+      dgWindows.forEach((w, idx) => {
+        itemEntries.push({
+          col1: `DG Window #${idx + 1} (${w.panelCount || 2}-Panel ${w.frameType})`,
+          col2: `${formatDim(w.width, measurementUnit)} × ${formatDim(w.height, measurementUnit)} · ${formatGaugeLabel(w.sectionGauge)}`,
+          col3: `Qty: ${w.qty || 1}`,
+        });
+      });
+      doors.forEach((d, idx) => {
+        itemEntries.push({
+          col1: `Door #${idx + 1} (${d.outer})`,
+          col2: `${formatDim(d.width, measurementUnit)} × ${formatDim(d.height, measurementUnit)} · ${formatGaugeLabel(d.sectionGauge)}`,
+          col3: `Qty: ${d.qty || 1}`,
+        });
+      });
+      fixframes.forEach((f, idx) => {
+        itemEntries.push({
+          col1: `Fix Frame #${idx + 1} (${f.outer})`,
+          col2: `${formatDim(f.width, measurementUnit)} × ${formatDim(f.height, measurementUnit)} · ${formatGaugeLabel(f.sectionGauge)}`,
+          col3: `Qty: ${f.qty || 1}`,
+        });
+      });
+      openableWindows.forEach((o, idx) => {
+        itemEntries.push({
+          col1: `Openable #${idx + 1} (${o.outer})`,
+          col2: `${formatDim(o.width, measurementUnit)} × ${formatDim(o.height, measurementUnit)} · ${formatGaugeLabel(o.sectionGauge)}`,
+          col3: `Qty: ${o.qty || 1}`,
+        });
+      });
+      slidingDoors.forEach((s, idx) => {
+        itemEntries.push({
+          col1: `Sliding Door #${idx + 1} (${s.panelCount || 2}-Panel ${s.outer})`,
+          col2: `${formatDim(s.width, measurementUnit)} × ${formatDim(s.height, measurementUnit)} · ${formatGaugeLabel(s.sectionGauge)}`,
+          col3: `Qty: ${s.qty || 1}`,
+        });
+      });
+      projectExtras.forEach((ex, idx) => {
+        itemEntries.push({
+          col1: `Extra #${idx + 1} (${ex.section})`,
+          col2: `${ex.lengthFt} ft · ${formatGaugeLabel(ex.gauge)}`,
+          col3: `Qty: ${ex.qty || 1}`,
+        });
+      });
+
+      // Build Summary lines
+      const summaryLines: {
+        label: string;
+        value: string;
+        tone?: 'muted' | 'green' | 'amber' | 'grand';
+      }[] = [
+        {
+          label: 'Aluminium Gross Total:',
+          value: `Rs ${Math.round(activeQuote.alumTotal).toLocaleString()}`,
+        },
+      ];
+      if (layoutConfig.showDiscountRow) {
+        summaryLines.push({
+          label: `Discount (${markupPct}%):`,
+          value: `- Rs ${Math.round(
+            Math.max(0, activeQuote.alumTotal - activeQuote.alumWithMarkup)
+          ).toLocaleString()}`,
+          tone: 'green',
+        });
+      }
+      summaryLines.push({
+        label: 'Aluminium Net Total (After Discount):',
+        value: `Rs ${Math.round(activeQuote.alumWithMarkup).toLocaleString()}`,
+        tone: 'amber',
+      });
+      if (layoutConfig.showHardwareRow) {
+        summaryLines.push({
+          label: `Hardware (${activeQuote.totalUnits} units × Rs ${hardwareRate}):`,
+          value: `Rs ${Math.round(activeQuote.hardwareTotal).toLocaleString()}`,
+        });
+      }
+      activeQuote.glassLines.forEach((gl) => {
+        summaryLines.push({
+          label: `${gl.description} (${gl.sqft.toFixed(1)} sq.ft @ Rs ${gl.rate}):`,
+          value: `Rs ${Math.round(gl.total).toLocaleString()}`,
+        });
+      });
+      if (layoutConfig.showTransportRow && activeQuote.transportRent > 0) {
+        summaryLines.push({
+          label: 'Transport Rent:',
+          value: `Rs ${Math.round(activeQuote.transportRent).toLocaleString()}`,
+        });
+      }
+      if (layoutConfig.showLabourRow && activeQuote.labourCost > 0) {
+        summaryLines.push({
+          label: 'Labour / Installation:',
+          value: `Rs ${Math.round(activeQuote.labourCost).toLocaleString()}`,
+        });
+      }
+      summaryLines.push({
+        label: 'NET GRAND TOTAL:',
+        value: `Rs ${Math.round(activeQuote.grandTotal).toLocaleString()}`,
+        tone: 'grand',
+      });
+
+      // Paginate into structured A4 page descriptors
+      type QuotePageBlock =
+        | { kind: 'ITEMS_HEADER' }
+        | { kind: 'ITEM_ROW'; item: { col1: string; col2: string; col3: string } }
+        | { kind: 'ALUM_HEADER' }
+        | { kind: 'ALUM_ROW'; row: AluminiumCostRow }
+        | { kind: 'TOTALS_CARD' };
+
+      const startY = 204;
+      const itemHeaderH = 34;
+      const itemRowH = 34;
+      const alumHeaderH = 38;
+      const alumRowH = 38;
+      const totalsCardH = 44 + summaryLines.length * 32;
+
+      const pagesPlan: QuotePageBlock[][] = [[]];
+      let curY = startY;
+
+      const startNewPage = () => {
+        pagesPlan.push([]);
+        curY = startY;
+      };
+      const curPage = () => pagesPlan[pagesPlan.length - 1];
+
+      if (itemEntries.length > 0) {
+        if (curY + itemHeaderH + itemRowH > maxContentBottomY) startNewPage();
+        curPage().push({ kind: 'ITEMS_HEADER' });
+        curY += itemHeaderH;
+        for (const item of itemEntries) {
+          if (curY + itemRowH > maxContentBottomY) {
+            startNewPage();
+            curPage().push({ kind: 'ITEMS_HEADER' });
+            curY += itemHeaderH;
+          }
+          curPage().push({ kind: 'ITEM_ROW', item });
+          curY += itemRowH;
+        }
+        curY += 16;
+      }
+
+      if (activeQuote.aluminiumRows.length > 0) {
+        if (curY + alumHeaderH + alumRowH > maxContentBottomY) startNewPage();
+        curPage().push({ kind: 'ALUM_HEADER' });
+        curY += alumHeaderH;
+        for (const row of activeQuote.aluminiumRows) {
+          if (curY + alumRowH > maxContentBottomY) {
+            startNewPage();
+            curPage().push({ kind: 'ALUM_HEADER' });
+            curY += alumHeaderH;
+          }
+          curPage().push({ kind: 'ALUM_ROW', row });
+          curY += alumRowH;
+        }
+        curY += 18;
+      }
+
+      if (curY + totalsCardH > maxContentBottomY) {
+        startNewPage();
+      }
+      curPage().push({ kind: 'TOTALS_CARD' });
+
+      const totalPages = pagesPlan.length;
+      const pageCanvases: HTMLCanvasElement[] = [];
+
+      // Fixed column geometry for aligned borders
+      const tX = 36;
+      const tW = width - 72; // 1028px
+      const colWidths = [452, 102, 122, 166, 186]; // 44%, 10%, 12%, 16%, 18% -> sums to 1028
+      const colX = [
+        tX,
+        tX + colWidths[0],
+        tX + colWidths[0] + colWidths[1],
+        tX + colWidths[0] + colWidths[1] + colWidths[2],
+        tX + colWidths[0] + colWidths[1] + colWidths[2] + colWidths[3],
+        tX + tW,
+      ];
+
+      for (let pIdx = 0; pIdx < totalPages; pIdx++) {
+        const pgCanvas = document.createElement('canvas');
+        pgCanvas.width = width;
+        pgCanvas.height = a4PageHeight;
+        const pCtx = pgCanvas.getContext('2d');
+        if (!pCtx) continue;
+
+        renderA4PageShell(pCtx, pIdx + 1, totalPages, title);
+
+        let y = startY;
+        const blocks = pagesPlan[pIdx];
+        for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+          const blk = blocks[bIdx];
+          if (blk.kind === 'ITEMS_HEADER') {
+            pCtx.fillStyle = '#1C222B';
+            pCtx.fillRect(tX, y, tW, itemHeaderH);
+            pCtx.strokeStyle = 'rgba(245, 183, 56, 0.5)';
+            pCtx.lineWidth = 1;
+            pCtx.strokeRect(tX, y, tW, itemHeaderH);
+            pCtx.fillStyle = '#F5B738';
+            pCtx.font = 'bold 13px sans-serif';
+            drawTruncatedText(
+              pCtx,
+              `PROJECT ITEMS & MEASUREMENTS (${activeQuote.totalUnits} Units)`,
+              tX + 12,
+              y + 22,
+              640,
+              'left'
+            );
+            pCtx.font = 'bold 12px monospace';
+            drawTruncatedText(pCtx, 'SPECIFICATIONS & QTY', width - 50, y + 22, 320, 'right');
+            y += itemHeaderH;
+          } else if (blk.kind === 'ITEM_ROW') {
+            pCtx.fillStyle = 'rgba(12, 15, 20, 0.86)';
+            pCtx.fillRect(tX, y, tW, itemRowH);
+            pCtx.strokeStyle = 'rgba(51, 65, 85, 0.85)';
+            pCtx.lineWidth = 1;
+            pCtx.strokeRect(tX, y, tW, itemRowH);
+            pCtx.fillStyle = '#F8FAFC';
+            pCtx.font = '13px sans-serif';
+            drawTruncatedText(pCtx, blk.item.col1, tX + 12, y + 22, 350, 'left');
+            pCtx.fillStyle = '#FDE68A';
+            pCtx.font = '12.5px monospace';
+            drawTruncatedText(pCtx, blk.item.col2, tX + 380, y + 22, 460, 'left');
+            pCtx.fillStyle = '#34D399';
+            pCtx.font = 'bold 12.5px monospace';
+            drawTruncatedText(pCtx, blk.item.col3, width - 50, y + 22, 150, 'right');
+            y += itemRowH;
+            const nextKind = blocks[bIdx + 1]?.kind;
+            if (nextKind && nextKind !== 'ITEM_ROW') y += 16;
+          } else if (blk.kind === 'ALUM_HEADER') {
+            pCtx.fillStyle = '#1C222B';
+            pCtx.fillRect(tX, y, tW, alumHeaderH);
+            pCtx.strokeStyle = 'rgba(100, 116, 139, 0.85)';
+            pCtx.lineWidth = 1;
+            pCtx.strokeRect(tX, y, tW, alumHeaderH);
+            for (let c = 1; c <= 4; c++) {
+              pCtx.beginPath();
+              pCtx.moveTo(colX[c], y);
+              pCtx.lineTo(colX[c], y + alumHeaderH);
+              pCtx.stroke();
+            }
+            pCtx.fillStyle = '#FDE68A';
+            pCtx.font = 'bold 13px sans-serif';
+            drawTruncatedText(pCtx, 'Section / Item', colX[0] + 14, y + 24, colWidths[0] - 24, 'left');
+            drawTruncatedText(
+              pCtx,
+              'Bars',
+              colX[1] + colWidths[1] / 2,
+              y + 24,
+              colWidths[1] - 12,
+              'center'
+            );
+            drawTruncatedText(
+              pCtx,
+              'Feet',
+              colX[2] + colWidths[2] / 2,
+              y + 24,
+              colWidths[2] - 12,
+              'center'
+            );
+            drawTruncatedText(pCtx, 'Rate/ft', colX[4] - 14, y + 24, colWidths[3] - 20, 'right');
+            drawTruncatedText(pCtx, 'Amount', colX[5] - 14, y + 24, colWidths[4] - 20, 'right');
+            y += alumHeaderH;
+          } else if (blk.kind === 'ALUM_ROW') {
+            const r = blk.row;
+            pCtx.fillStyle = 'rgba(12, 15, 20, 0.88)';
+            pCtx.fillRect(tX, y, tW, alumRowH);
+            pCtx.strokeStyle = 'rgba(51, 65, 85, 0.85)';
+            pCtx.lineWidth = 1;
+            pCtx.strokeRect(tX, y, tW, alumRowH);
+            for (let c = 1; c <= 4; c++) {
+              pCtx.beginPath();
+              pCtx.moveTo(colX[c], y);
+              pCtx.lineTo(colX[c], y + alumRowH);
+              pCtx.stroke();
+            }
+            pCtx.fillStyle = '#FFFFFF';
+            pCtx.font = '13.5px sans-serif';
+            drawTruncatedText(
+              pCtx,
+              `${resolveSectionLabel(r.section)} (${formatGaugeLabel(r.gauge)})`,
+              colX[0] + 14,
+              y + 24,
+              colWidths[0] - 24,
+              'left'
+            );
+            pCtx.fillStyle = '#E2E8F0';
+            pCtx.font = '13.5px monospace';
+            drawTruncatedText(
+              pCtx,
+              String(r.bars),
+              colX[1] + colWidths[1] / 2,
+              y + 24,
+              colWidths[1] - 12,
+              'center'
+            );
+            drawTruncatedText(
+              pCtx,
+              String(r.totalFt),
+              colX[2] + colWidths[2] / 2,
+              y + 24,
+              colWidths[2] - 12,
+              'center'
+            );
+            drawTruncatedText(
+              pCtx,
+              `Rs ${Math.round(r.ratePerFt).toLocaleString()}`,
+              colX[4] - 14,
+              y + 24,
+              colWidths[3] - 20,
+              'right'
+            );
+            pCtx.fillStyle = '#F5B738';
+            pCtx.font = 'bold 14px monospace';
+            drawTruncatedText(
+              pCtx,
+              `Rs ${Math.round(r.cost).toLocaleString()}`,
+              colX[5] - 14,
+              y + 24,
+              colWidths[4] - 20,
+              'right'
+            );
+            y += alumRowH;
+            const nextKind = blocks[bIdx + 1]?.kind;
+            if (nextKind && nextKind !== 'ALUM_ROW') y += 18;
+          } else if (blk.kind === 'TOTALS_CARD') {
+            pCtx.fillStyle = 'rgba(12, 15, 20, 0.92)';
+            pCtx.fillRect(tX, y, tW, totalsCardH);
+            pCtx.strokeStyle = 'rgba(100, 116, 139, 0.85)';
+            pCtx.lineWidth = 1.25;
+            pCtx.strokeRect(tX, y, tW, totalsCardH);
+
+            let ty = y + 28;
+            summaryLines.forEach((sl) => {
+              if (sl.tone === 'grand') {
+                pCtx.strokeStyle = 'rgba(245, 183, 56, 0.65)';
+                pCtx.lineWidth = 1.5;
+                pCtx.beginPath();
+                pCtx.moveTo(tX + 16, ty - 16);
+                pCtx.lineTo(tX + tW - 16, ty - 16);
+                pCtx.stroke();
+                ty += 6;
+                pCtx.fillStyle = '#F5B738';
+                pCtx.font = 'bold 18px monospace';
+                drawTruncatedText(pCtx, sl.label, tX + 18, ty, 620, 'left');
+                drawTruncatedText(pCtx, sl.value, tX + tW - 18, ty, 320, 'right');
+              } else {
+                pCtx.fillStyle =
+                  sl.tone === 'green'
+                    ? '#34D399'
+                    : sl.tone === 'amber'
+                    ? '#FCD34D'
+                    : '#CBD5E1';
+                pCtx.font = sl.tone === 'amber' ? 'bold 13.5px monospace' : '13.5px monospace';
+                drawTruncatedText(pCtx, sl.label, tX + 18, ty, 660, 'left');
+
+                pCtx.fillStyle =
+                  sl.tone === 'green'
+                    ? '#34D399'
+                    : sl.tone === 'amber'
+                    ? '#F5B738'
+                    : '#FFFFFF';
+                pCtx.font = 'bold 14px monospace';
+                drawTruncatedText(pCtx, sl.value, tX + tW - 18, ty, 280, 'right');
+              }
+              ty += 32;
+            });
+            y += totalsCardH;
+          }
+        }
+
+        pageCanvases.push(pgCanvas);
+      }
+
+      const canvas = stitchCanvasesVertical(pageCanvases);
+      return { canvas, pageCanvases, title };
+    }
+
+    // Non-Quotation Charts: CUTTING, LENGTH, GLASS (also cleanly A4 multi-page paginated)
     const lines: { left: string; mid?: string; right: string; highlight?: boolean }[] = [];
-    let title = 'OFFICIAL QUOTATION';
+    let title = 'OFFICIAL CHART';
 
     if (chartType === 'CUTTING') {
       title = 'WORKSHOP CUTTING CHART & BAR OPTIMIZATION';
@@ -1529,7 +2183,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
         right: `${grandBars} Bars · ${grandFt} Feet`,
         highlight: true,
       });
-    } else if (chartType === 'GLASS') {
+    } else {
       title = 'GLASS CUTTING SCHEDULE & TOTAL BILL';
       glassCuts.forEach((g) => {
         lines.push({
@@ -1552,317 +2206,68 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
         right: `Rs ${Math.round(activeQuote.glassTotal).toLocaleString()}`,
         highlight: true,
       });
-    } else {
-      title = 'OFFICIAL QUOTATION & COST SUMMARY';
-      const itemEntries: { left: string; mid?: string; right: string; highlight?: boolean }[] = [];
-      windows.forEach((w, idx) => {
-        itemEntries.push({
-          left: `Window #${idx + 1} (${w.panelCount || 2}-Panel ${w.frameType})`,
-          mid: `${formatDim(w.width, measurementUnit)} × ${formatDim(w.height, measurementUnit)} · ${formatGaugeLabel(w.sectionGauge)}`,
-          right: `Qty: ${w.qty || 1}`,
-        });
-      });
-      dgWindows.forEach((w, idx) => {
-        itemEntries.push({
-          left: `DG Window #${idx + 1} (${w.panelCount || 2}-Panel ${w.frameType})`,
-          mid: `${formatDim(w.width, measurementUnit)} × ${formatDim(w.height, measurementUnit)} · ${formatGaugeLabel(w.sectionGauge)}`,
-          right: `Qty: ${w.qty || 1}`,
-        });
-      });
-      doors.forEach((d, idx) => {
-        itemEntries.push({
-          left: `Door #${idx + 1} (${d.outer})`,
-          mid: `${formatDim(d.width, measurementUnit)} × ${formatDim(d.height, measurementUnit)} · ${formatGaugeLabel(d.sectionGauge)}`,
-          right: `Qty: ${d.qty || 1}`,
-        });
-      });
-      fixframes.forEach((f, idx) => {
-        itemEntries.push({
-          left: `Fix Frame #${idx + 1} (${f.outer})`,
-          mid: `${formatDim(f.width, measurementUnit)} × ${formatDim(f.height, measurementUnit)} · ${formatGaugeLabel(f.sectionGauge)}`,
-          right: `Qty: ${f.qty || 1}`,
-        });
-      });
-      openableWindows.forEach((o, idx) => {
-        itemEntries.push({
-          left: `Openable #${idx + 1} (${o.outer})`,
-          mid: `${formatDim(o.width, measurementUnit)} × ${formatDim(o.height, measurementUnit)} · ${formatGaugeLabel(o.sectionGauge)}`,
-          right: `Qty: ${o.qty || 1}`,
-        });
-      });
-      slidingDoors.forEach((s, idx) => {
-        itemEntries.push({
-          left: `Sliding Door #${idx + 1} (${s.panelCount || 2}-Panel ${s.outer})`,
-          mid: `${formatDim(s.width, measurementUnit)} × ${formatDim(s.height, measurementUnit)} · ${formatGaugeLabel(s.sectionGauge)}`,
-          right: `Qty: ${s.qty || 1}`,
-        });
-      });
-      projectExtras.forEach((ex, idx) => {
-        itemEntries.push({
-          left: `Extra #${idx + 1} (${ex.section})`,
-          mid: `${ex.lengthFt} ft · ${formatGaugeLabel(ex.gauge)}`,
-          right: `Qty: ${ex.qty || 1}`,
-        });
-      });
-      if (itemEntries.length > 0) {
-        lines.push({
-          left: `PROJECT ITEMS & MEASUREMENTS (${activeQuote.totalUnits} Units)`,
-          right: `${normalizeOfficialColor(ctxColor)} · ${formatGaugeLabel(ctxGauge)}`,
-          highlight: true,
-        });
-        itemEntries.forEach((entry) => lines.push(entry));
-      }
-      activeQuote.aluminiumRows.forEach((row) => {
-        lines.push({
-          left: `${resolveSectionLabel(row.section)} (${formatGaugeLabel(row.gauge)})`,
-          mid: `${row.bars} Bars · ${row.totalFt} ft @ Rs ${Math.round(row.ratePerFt)}`,
-          right: `Rs ${Math.round(row.cost).toLocaleString()}`,
-        });
-      });
-      lines.push({
-        left: 'Aluminium Gross Total',
-        right: `Rs ${Math.round(activeQuote.alumTotal).toLocaleString()}`,
-      });
-      if (layoutConfig.showDiscountRow) {
-        lines.push({
-          left: `Discount (${markupPct}%)`,
-          right: `- Rs ${Math.round(Math.max(0, activeQuote.alumTotal - activeQuote.alumWithMarkup)).toLocaleString()}`,
-        });
-      }
-      lines.push({
-        left: 'Aluminium Net Total (After Discount)',
-        right: `Rs ${Math.round(activeQuote.alumWithMarkup).toLocaleString()}`,
-        highlight: true,
-      });
-      if (layoutConfig.showHardwareRow) {
-        lines.push({
-          left: `Hardware (${activeQuote.totalUnits} units x Rs ${hardwareRate})`,
-          right: `Rs ${Math.round(activeQuote.hardwareTotal).toLocaleString()}`,
-        });
-      }
-      activeQuote.glassLines.forEach((gl) => {
-        lines.push({
-          left: `${gl.description} (${gl.sqft.toFixed(1)} sq.ft @ Rs ${gl.rate})`,
-          right: `Rs ${Math.round(gl.total).toLocaleString()}`,
-        });
-      });
-      if (layoutConfig.showTransportRow && activeQuote.transportRent > 0) {
-        lines.push({
-          left: 'Transport Rent',
-          right: `Rs ${Math.round(activeQuote.transportRent).toLocaleString()}`,
-        });
-      }
-      if (layoutConfig.showLabourRow && activeQuote.labourCost > 0) {
-        lines.push({
-          left: 'Labour / Installation',
-          right: `Rs ${Math.round(activeQuote.labourCost).toLocaleString()}`,
-        });
-      }
-      lines.push({
-        left: 'NET GRAND TOTAL',
-        right: `Rs ${Math.round(activeQuote.grandTotal).toLocaleString()}`,
-        highlight: true,
-      });
     }
 
-    const width = 1100;
-    const a4PageHeight = 1556; // Exact 210:297 A4 Portrait aspect ratio (1100 * 297 / 210)
-    const rowH = chartType === 'QUOTATION' ? 42 : 38;
-    const contentNeededH = 290 + lines.length * rowH + 130;
-    const height =
-      chartType === 'QUOTATION'
-        ? Math.max(a4PageHeight, Math.ceil(contentNeededH / a4PageHeight) * a4PageHeight)
-        : Math.max(760, contentNeededH);
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
+    const rowH = 38;
+    const startY = 206;
+    const rowsPerPage = Math.max(1, Math.floor((maxContentBottomY - startY) / rowH));
+    const chunks: typeof lines[] = [];
+    for (let i = 0; i < lines.length; i += rowsPerPage) {
+      chunks.push(lines.slice(i, i + rowsPerPage));
+    }
+    if (chunks.length === 0) chunks.push([]);
 
-    ctx.fillStyle = '#0D1118';
-    ctx.fillRect(0, 0, width, height);
+    const totalPages = chunks.length;
+    const pageCanvases: HTMLCanvasElement[] = [];
 
-    if (layoutConfig.showLetterheadBackground && safeLetterheadBgUrl) {
-      let bgImg = await loadImg(safeLetterheadBgUrl);
-      if (!bgImg && safeLetterheadBgUrl !== bossLetterheadCleanImg) {
-        bgImg = await loadImg(bossLetterheadCleanImg);
-      }
-      if (bgImg) {
-        ctx.save();
-        ctx.globalAlpha =
-          layoutConfig.watermarkOpacity != null
-            ? layoutConfig.watermarkOpacity / 100
-            : layoutConfig.letterheadOpacity || 0.28;
-        const fitStyle = layoutConfig.backgroundFitStyle || 'FILL';
-        if (fitStyle === 'FIT' || fitStyle === 'CROP') {
-          const iw = bgImg.naturalWidth || bgImg.width || width;
-          const ih = bgImg.naturalHeight || bgImg.height || height;
-          const scale =
-            fitStyle === 'CROP'
-              ? Math.max(width / iw, height / ih)
-              : Math.min(width / iw, height / ih);
-          const dw = iw * scale;
-          const dh = ih * scale;
-          const dx = (width - dw) / 2;
-          const dy = fitStyle === 'CROP' ? 0 : (height - dh) / 2;
-          ctx.drawImage(bgImg, dx, dy, dw, dh);
-        } else {
-          ctx.drawImage(bgImg, 0, 0, width, height);
+    for (let pIdx = 0; pIdx < totalPages; pIdx++) {
+      const pgCanvas = document.createElement('canvas');
+      pgCanvas.width = width;
+      pgCanvas.height = a4PageHeight;
+      const pCtx = pgCanvas.getContext('2d');
+      if (!pCtx) continue;
+
+      renderA4PageShell(pCtx, pIdx + 1, totalPages, title);
+
+      let y = startY;
+      chunks[pIdx].forEach((ln) => {
+        pCtx.fillStyle = ln.highlight ? 'rgba(245, 183, 56, 0.16)' : 'rgba(12, 15, 20, 0.85)';
+        pCtx.fillRect(36, y, width - 72, 34);
+        pCtx.strokeStyle = ln.highlight ? 'rgba(245, 183, 56, 0.5)' : 'rgba(51, 65, 85, 0.75)';
+        pCtx.lineWidth = 1;
+        pCtx.strokeRect(36, y, width - 72, 34);
+
+        pCtx.fillStyle = ln.highlight ? '#F5B738' : '#F8FAFC';
+        pCtx.font = ln.highlight ? 'bold 14.5px sans-serif' : '13.5px sans-serif';
+        drawTruncatedText(pCtx, ln.left, 50, y + 22, ln.mid ? 375 : 720, 'left');
+
+        if (ln.mid) {
+          pCtx.fillStyle = '#FDE68A';
+          pCtx.font = '12.5px monospace';
+          drawTruncatedText(pCtx, ln.mid, 438, y + 22, 390, 'left');
         }
-        ctx.restore();
 
-        if ((layoutConfig.backgroundDarkness ?? 32) > 0) {
-          ctx.save();
-          ctx.fillStyle = `rgba(0, 0, 0, ${(layoutConfig.backgroundDarkness ?? 32) / 100})`;
-          ctx.fillRect(0, 0, width, height);
-          ctx.restore();
-        }
-      }
+        pCtx.fillStyle = ln.highlight ? '#F5B738' : '#34D399';
+        pCtx.font = ln.highlight ? 'bold 15px monospace' : 'bold 13.5px monospace';
+        drawTruncatedText(pCtx, ln.right, width - 50, y + 22, 240, 'right');
+        y += rowH;
+      });
+
+      pageCanvases.push(pgCanvas);
     }
 
-    ctx.strokeStyle = '#F5B738';
-    ctx.lineWidth = 4;
-    ctx.strokeRect(16, 16, width - 32, height - 32);
-
-    const logoImg = await loadImg(activeShopLogoUrl);
-    if (logoImg) {
-      const bx = 40;
-      const by = 40;
-      const bs = 84;
-      const r = 14;
-      const drawBadgePath = () => {
-        ctx.beginPath();
-        ctx.moveTo(bx + r, by);
-        ctx.lineTo(bx + bs - r, by);
-        ctx.quadraticCurveTo(bx + bs, by, bx + bs, by + r);
-        ctx.lineTo(bx + bs, by + bs - r);
-        ctx.quadraticCurveTo(bx + bs, by + bs, bx + bs - r, by + bs);
-        ctx.lineTo(bx + r, by + bs);
-        ctx.quadraticCurveTo(bx, by + bs, bx, by + bs - r);
-        ctx.lineTo(bx, by + r);
-        ctx.quadraticCurveTo(bx, by, bx + r, by);
-        ctx.closePath();
-      };
-      ctx.save();
-      drawBadgePath();
-      ctx.fillStyle = '#0C0F14';
-      ctx.fill();
-      ctx.clip();
-      const pad = 6;
-      const iw = logoImg.naturalWidth || logoImg.width || bs;
-      const ih = logoImg.naturalHeight || logoImg.height || bs;
-      const scale = Math.min((bs - pad * 2) / iw, (bs - pad * 2) / ih);
-      const dw = iw * scale;
-      const dh = ih * scale;
-      ctx.drawImage(logoImg, bx + (bs - dw) / 2, by + (bs - dh) / 2, dw, dh);
-      ctx.restore();
-      ctx.strokeStyle = '#F5B738';
-      ctx.lineWidth = 3;
-      drawBadgePath();
-      ctx.stroke();
-    }
-
-    ctx.fillStyle = '#F5B738';
-    ctx.font = 'bold 26px sans-serif';
-    drawTruncatedText(ctx, companyName || 'BOSS ALUMINIUM & GLASS', 142, 66, 480);
-    ctx.fillStyle = '#FDE68A';
-    ctx.font = '600 14px sans-serif';
-    drawTruncatedText(ctx, companyTagline || 'STRONGER · SMARTER · BETTER', 142, 92, 480);
-    ctx.fillStyle = '#CBD5E1';
-    ctx.font = '13px sans-serif';
-    drawTruncatedText(
-      ctx,
-      `Phone: ${companyPhone} · ${companyAddress}${companyNtn?.trim() ? ` · NTN: ${companyNtn.trim()}` : ''}`,
-      142,
-      116,
-      480
-    );
-
-    ctx.fillStyle = '#F5B738';
-    ctx.font = 'bold 18px monospace';
-    drawTruncatedText(ctx, `${title} (${quoteRefNumber})`, width - 44, 68, 430, 'right');
-    ctx.fillStyle = '#E2E8F0';
-    ctx.font = '13px monospace';
-    drawTruncatedText(
-      ctx,
-      `Date: ${new Date().toLocaleDateString('en-GB')}${rateListEffectiveDate ? ` · Rates W.E.F: ${rateListEffectiveDate}` : ''}`,
-      width - 44,
-      94,
-      430,
-      'right'
-    );
-    drawTruncatedText(
-      ctx,
-      `Customer: ${customerName || 'Valued Client'} ${customerPhone ? `(${customerPhone})` : ''}`,
-      width - 44,
-      118,
-      430,
-      'right'
-    );
-
-    ctx.strokeStyle = '#F5B738';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(40, 142);
-    ctx.lineTo(width - 40, 142);
-    ctx.stroke();
-
-    let y = 182;
-    lines.forEach((ln) => {
-      ctx.fillStyle = ln.highlight ? 'rgba(245, 183, 56, 0.16)' : 'rgba(12, 15, 20, 0.72)';
-      ctx.fillRect(40, y - 24, width - 80, 32);
-
-      ctx.fillStyle = ln.highlight ? '#F5B738' : '#F8FAFC';
-      ctx.font = ln.highlight ? 'bold 15px sans-serif' : '14px sans-serif';
-      drawTruncatedText(ctx, ln.left, 52, y - 3, ln.mid ? 375 : 700, 'left');
-
-      if (ln.mid) {
-        ctx.fillStyle = '#FDE68A';
-        ctx.font = '13px monospace';
-        drawTruncatedText(ctx, ln.mid, 438, y - 3, 390, 'left');
-      }
-
-      ctx.fillStyle = ln.highlight ? '#F5B738' : '#34D399';
-      ctx.font = ln.highlight ? 'bold 16px monospace' : 'bold 14px monospace';
-      drawTruncatedText(ctx, ln.right, width - 52, y - 3, 240, 'right');
-      y += rowH;
-    });
-
-    ctx.strokeStyle = 'rgba(245, 183, 56, 0.35)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(40, height - 74);
-    ctx.lineTo(width - 40, height - 74);
-    ctx.stroke();
-
-    ctx.fillStyle = '#94A3B8';
-    ctx.font = '12px sans-serif';
-    drawTruncatedText(
-      ctx,
-      `Terms & Conditions: ${layoutConfig.quotationFooterTerms || ''}`,
-      44,
-      height - 44,
-      width - 280,
-      'left'
-    );
-    ctx.fillStyle = '#FDE68A';
-    ctx.font = 'bold 12px sans-serif';
-    drawTruncatedText(
-      ctx,
-      layoutConfig.quotationSignatureLabel || 'Authorized Signature',
-      width - 44,
-      height - 44,
-      220,
-      'right'
-    );
-
-    return { canvas, title };
+    const canvas = stitchCanvasesVertical(pageCanvases);
+    return { canvas, pageCanvases, title };
   };
 
   // High-Resolution Canvas Builder for Saved History Quotation Item
   const buildHistoryExportCanvas = async (
     item: SavedQuotation
-  ): Promise<{ canvas: HTMLCanvasElement; title: string } | null> => {
+  ): Promise<{
+    canvas: HTMLCanvasElement;
+    pageCanvases: HTMLCanvasElement[];
+    title: string;
+  } | null> => {
     const loadImg = loadExportImageSafe;
 
     const lines: { left: string; mid?: string; right: string; highlight?: boolean }[] = [
@@ -1920,36 +2325,25 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
       }
       if (bgImg) {
         ctx.save();
+        const rawOpacityPct = layoutConfig.watermarkOpacity ?? 7;
         ctx.globalAlpha =
-          layoutConfig.watermarkOpacity != null
-            ? layoutConfig.watermarkOpacity / 100
-            : layoutConfig.letterheadOpacity || 0.28;
-        const fitStyle = layoutConfig.backgroundFitStyle || 'FILL';
-        if (fitStyle === 'FIT' || fitStyle === 'CROP') {
-          const iw = bgImg.naturalWidth || bgImg.width || width;
-          const ih = bgImg.naturalHeight || bgImg.height || height;
-          const scale =
-            fitStyle === 'CROP'
-              ? Math.max(width / iw, height / ih)
-              : Math.min(width / iw, height / ih);
-          const dw = iw * scale;
-          const dh = ih * scale;
-          const dx = (width - dw) / 2;
-          const dy = fitStyle === 'CROP' ? 0 : (height - dh) / 2;
-          ctx.drawImage(bgImg, dx, dy, dw, dh);
-        } else {
-          ctx.drawImage(bgImg, 0, 0, width, height);
-        }
+          rawOpacityPct > 15 ? 0.07 : Math.min(0.12, Math.max(0.03, rawOpacityPct / 100));
+        const bodyTop = 154;
+        const bodyBottom = height - 88;
+        const bodyW = width - 120;
+        const bodyH = bodyBottom - bodyTop;
+        const iw = bgImg.naturalWidth || bgImg.width || bodyW;
+        const ih = bgImg.naturalHeight || bgImg.height || bodyH;
+        const scale = Math.min(bodyW / iw, bodyH / ih);
+        const dw = iw * scale;
+        const dh = ih * scale;
+        ctx.drawImage(bgImg, (width - dw) / 2, bodyTop + (bodyH - dh) / 2, dw, dh);
         ctx.restore();
-
-        if ((layoutConfig.backgroundDarkness ?? 32) > 0) {
-          ctx.save();
-          ctx.fillStyle = `rgba(0, 0, 0, ${(layoutConfig.backgroundDarkness ?? 32) / 100})`;
-          ctx.fillRect(0, 0, width, height);
-          ctx.restore();
-        }
       }
     }
+
+    ctx.fillStyle = '#0B101A';
+    ctx.fillRect(18, 18, width - 36, 124);
 
     ctx.strokeStyle = '#F5B738';
     ctx.lineWidth = 4;
@@ -1957,8 +2351,8 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
 
     const logoImg = await loadImg(activeShopLogoUrl);
     if (logoImg) {
-      const bx = 40;
-      const by = 40;
+      const bx = 38;
+      const by = 32;
       const bs = 84;
       const r = 14;
       const drawBadgePath = () => {
@@ -1994,48 +2388,54 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
     }
 
     ctx.fillStyle = '#F5B738';
-    ctx.font = 'bold 26px sans-serif';
-    drawTruncatedText(ctx, companyName || 'BOSS ALUMINIUM & GLASS', 142, 66, 480);
+    ctx.font = 'bold 25px sans-serif';
+    drawTruncatedText(ctx, companyName || 'BOSS ALUMINIUM & GLASS', 138, 60, 470);
     ctx.fillStyle = '#FDE68A';
-    ctx.font = '600 14px sans-serif';
-    drawTruncatedText(ctx, companyTagline || 'STRONGER · SMARTER · BETTER', 142, 92, 480);
+    ctx.font = '600 13.5px sans-serif';
+    drawTruncatedText(ctx, companyTagline || 'STRONGER · SMARTER · BETTER', 138, 86, 470);
     ctx.fillStyle = '#CBD5E1';
-    ctx.font = '13px sans-serif';
+    ctx.font = '12.5px sans-serif';
     drawTruncatedText(
       ctx,
       `Phone: ${companyPhone} · ${companyAddress}${companyNtn?.trim() ? ` · NTN: ${companyNtn.trim()}` : ''}`,
-      142,
-      116,
-      480
+      138,
+      112,
+      470
     );
 
     const title = 'SAVED OFFICIAL QUOTATION';
     ctx.fillStyle = '#F5B738';
-    ctx.font = 'bold 18px monospace';
-    drawTruncatedText(ctx, title, width - 44, 68, 430, 'right');
+    ctx.font = 'bold 17px monospace';
+    drawTruncatedText(ctx, title, width - 40, 56, 435, 'right');
+    ctx.fillStyle = '#FDE68A';
+    ctx.font = 'bold 12.5px monospace';
+    drawTruncatedText(ctx, 'Page 1 of 1', width - 40, 80, 435, 'right');
     ctx.fillStyle = '#E2E8F0';
-    ctx.font = '13px monospace';
-    drawTruncatedText(ctx, `Saved Date: ${item.timestamp}`, width - 44, 94, 430, 'right');
+    ctx.font = '12.5px monospace';
+    drawTruncatedText(ctx, `Saved Date: ${item.timestamp}`, width - 40, 102, 435, 'right');
     drawTruncatedText(
       ctx,
       `Customer: ${item.customerName || item.label} ${item.customerPhone ? `(${item.customerPhone})` : ''}`,
-      width - 44,
-      118,
-      430,
+      width - 40,
+      124,
+      435,
       'right'
     );
 
     ctx.strokeStyle = '#F5B738';
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.moveTo(40, 142);
-    ctx.lineTo(width - 40, 142);
+    ctx.moveTo(36, 142);
+    ctx.lineTo(width - 36, 142);
     ctx.stroke();
 
     let y = 190;
     lines.forEach((ln) => {
-      ctx.fillStyle = ln.highlight ? 'rgba(245, 183, 56, 0.18)' : 'rgba(12, 15, 20, 0.75)';
-      ctx.fillRect(40, y - 26, width - 80, 38);
+      ctx.fillStyle = ln.highlight ? 'rgba(245, 183, 56, 0.18)' : 'rgba(12, 15, 20, 0.85)';
+      ctx.fillRect(36, y - 26, width - 72, 38);
+      ctx.strokeStyle = ln.highlight ? 'rgba(245, 183, 56, 0.55)' : 'rgba(51, 65, 85, 0.8)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(36, y - 26, width - 72, 38);
 
       ctx.fillStyle = ln.highlight ? '#F5B738' : '#F8FAFC';
       ctx.font = ln.highlight ? 'bold 16px sans-serif' : '15px sans-serif';
@@ -2081,7 +2481,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
       'right'
     );
 
-    return { canvas, title };
+    return { canvas, pageCanvases: [canvas], title };
   };
 
   const buildExportFilesForTarget = async (
@@ -2101,13 +2501,16 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
         : await buildChartExportCanvas(target.chartType);
     if (!built) return null;
 
-    const { canvas, title } = built;
+    const { canvas, pageCanvases, title } = built;
     const baseSlug =
       target.kind === 'HISTORY'
         ? `Boss-Quotation-${(target.item.customerName || 'Client').replace(/\s+/g, '-')}-${target.item.id}`
         : `Boss-${target.chartType.toLowerCase()}-${Date.now()}`;
 
-    const pdfBlob = canvasToPdfBlob(canvas);
+    const pdfBlob =
+      pageCanvases && pageCanvases.length > 0
+        ? canvasesToPdfBlob(pageCanvases)
+        : canvasToPdfBlob(canvas);
     const pdfFile = new File([pdfBlob], `${baseSlug}.pdf`, { type: 'application/pdf' });
 
     const pngBlob = await new Promise<Blob | null>((resolve) => {
@@ -2226,7 +2629,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
     }
   };
 
-  // Chrome-Style 2-Column Split Print Preview Handler (Quotation, Glass, Cutting, Length & History)
+  // Chrome-Style Multi-Page A4 Print Preview Handler (Quotation, Glass, Cutting, Length & History)
   const handlePrintDocument = async (
     target:
       | { kind: 'CHART'; chartType: 'CUTTING' | 'LENGTH' | 'GLASS' | 'QUOTATION' }
@@ -2242,9 +2645,15 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
         return;
       }
 
-      const { canvas, title } = built;
+      const { canvas, pageCanvases, title } = built;
       const previewImageUrl = canvas.toDataURL('image/png');
-      const pdfBlob = canvasToPdfBlob(canvas);
+      const previewImageUrls = (pageCanvases && pageCanvases.length > 0 ? pageCanvases : [canvas]).map(
+        (c) => c.toDataURL('image/png')
+      );
+      const pdfBlob =
+        pageCanvases && pageCanvases.length > 0
+          ? canvasesToPdfBlob(pageCanvases)
+          : canvasToPdfBlob(canvas);
       const pdfUrl = URL.createObjectURL(pdfBlob);
       const baseSlug =
         target.kind === 'HISTORY'
@@ -2256,6 +2665,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
         return {
           title,
           previewImageUrl,
+          previewImageUrls,
           pdfUrl,
           fileName: `${baseSlug}.pdf`,
           pngFileName: `${baseSlug}.png`,
@@ -2721,10 +3131,10 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                 (cloudAccessInfo?.serverNowMs && cloudAccessInfo.serverNowMs > 0
                   ? cloudAccessInfo.serverNowMs
                   : getEffectiveServerNowMs()) || Date.now();
-              const daysLeft =
-                cloudAccessInfo?.expiresAt && cloudAccessInfo.expiresAt > effectiveNow
-                  ? Math.max(1, Math.ceil((cloudAccessInfo.expiresAt - effectiveNow) / 86400000))
-                  : null;
+              const daysLeft = computeRemainingSubscriptionDays({
+                expiresAt: cloudAccessInfo?.expiresAt,
+                nowMs: effectiveNow,
+              });
               const isOwnerAccount = Boolean(
                 authSession &&
                   isOwnerIdentity({
@@ -6189,273 +6599,354 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
             }}
             className="w-full max-w-full py-2 sm:py-3 overflow-auto"
           >
-            <div
-              className="boss-a4-scale-outer relative mx-auto shrink-0 overflow-hidden rounded-2xl shadow-2xl"
-              style={{
-                width: `${Math.round(794 * effectiveA4Scale)}px`,
-                height: `${Math.round(1123 * effectiveA4Scale)}px`,
-              }}
-            >
-              <div
-                id="boss-official-a4-quotation-sheet"
-                className="relative overflow-hidden rounded-2xl bg-[#0D1118] border-2 border-[#F5B738] flex flex-col justify-between"
-                style={{
-                  width: '794px',
-                  height: '1123px',
-                  transform: `scale(${effectiveA4Scale})`,
-                  transformOrigin: 'top left',
-                  aspectRatio: '210 / 297',
-                  padding: 0,
-                }}
-              >
-              {layoutConfig.showLetterheadBackground && safeLetterheadBgUrl && (
-                <>
-                  <img
-                    src={safeLetterheadBgUrl}
-                    onError={() => {
-                      if (!letterheadImgFailed && letterheadBgUrl !== bossLetterheadCleanImg) {
-                        setLetterheadImgFailed(true);
-                      } else {
-                        setBundledLetterheadImgFailed(true);
-                      }
-                    }}
-                    alt="Official Letterhead Background"
-                    style={{
-                      opacity: (layoutConfig.watermarkOpacity ?? 95) / 100,
-                      width: '100%',
-                      height: '100%',
-                      objectFit:
-                        layoutConfig.backgroundFitStyle === 'CROP'
-                          ? 'cover'
-                          : layoutConfig.backgroundFitStyle === 'FIT'
-                          ? 'contain'
-                          : 'fill',
-                      objectPosition:
-                        layoutConfig.backgroundFitStyle === 'CROP' ? 'top center' : 'center',
-                    }}
-                    className="pointer-events-none select-none absolute inset-0 w-full h-full z-0 transition-opacity"
-                  />
-                  {/* Background Darkness (Contrast) Overlay */}
-                  {(layoutConfig.backgroundDarkness ?? 32) > 0 && (
+            {(() => {
+              const summaryLineCount =
+                2 +
+                (layoutConfig.showDiscountRow ? 1 : 0) +
+                (layoutConfig.showHardwareRow ? 1 : 0) +
+                activeQuote.glassLines.length +
+                (layoutConfig.showTransportRow && activeQuote.transportRent > 0 ? 1 : 0) +
+                (layoutConfig.showLabourRow && activeQuote.labourCost > 0 ? 1 : 0) +
+                1;
+              const totalsEstH = 88 + summaryLineCount * 22;
+              const maxBodyH = 1123 - 118 - 46 - 56 - 44; // header + customer bar + footer + padding
+              const maxRowsPerPage = 19;
+              const maxRowsLastPage = Math.max(
+                3,
+                Math.floor((maxBodyH - totalsEstH - 42) / 34)
+              );
+
+              const allRows = activeQuote.aluminiumRows;
+              const domPages: { rows: AluminiumCostRow[]; showTotals: boolean }[] = [];
+              if (allRows.length === 0) {
+                domPages.push({ rows: [], showTotals: true });
+              } else {
+                for (let i = 0; i < allRows.length; i += maxRowsPerPage) {
+                  domPages.push({
+                    rows: allRows.slice(i, i + maxRowsPerPage),
+                    showTotals: false,
+                  });
+                }
+                const lastPage = domPages[domPages.length - 1];
+                if (lastPage.rows.length <= maxRowsLastPage) {
+                  lastPage.showTotals = true;
+                } else {
+                  const carryCount = lastPage.rows.length - maxRowsLastPage;
+                  const kept = lastPage.rows.slice(0, maxRowsLastPage);
+                  const overflow = lastPage.rows.slice(maxRowsLastPage);
+                  if (carryCount > 0 && overflow.length > 0) {
+                    lastPage.rows = kept;
+                    domPages.push({ rows: overflow, showTotals: true });
+                  } else {
+                    domPages.push({ rows: [], showTotals: true });
+                  }
+                }
+              }
+
+              const totalDomPages = domPages.length;
+              const subtleWatermarkOpacity =
+                (layoutConfig.watermarkOpacity ?? 7) > 15
+                  ? 0.07
+                  : Math.min(0.12, Math.max(0.03, (layoutConfig.watermarkOpacity ?? 7) / 100));
+
+              return (
+                <div className="flex flex-col items-center gap-4 mx-auto">
+                  {domPages.map((pg, pageIdx) => (
                     <div
-                      className="pointer-events-none absolute inset-0 z-0 bg-black transition-opacity"
-                      style={{ opacity: (layoutConfig.backgroundDarkness ?? 32) / 100 }}
-                    />
-                  )}
-                </>
-              )}
-
-              <div
-                className="relative z-10 flex-1 flex flex-col justify-between"
-                style={{
-                  paddingTop: `${layoutConfig.topHeaderOffset ?? 26}px`,
-                  paddingLeft: `${layoutConfig.innerFrameMargin ?? 14}px`,
-                  paddingRight: `${layoutConfig.innerFrameMargin ?? 14}px`,
-                  paddingBottom: `${layoutConfig.innerFrameMargin ?? 14}px`,
-                }}
-              >
-                {/* Content Block: Header, Customer Details, Cost Table, and Summary Totals grouped together with compact custom gap */}
-                <div
-                  className="w-full flex flex-col"
-                  style={{
-                    gap: `${layoutConfig.contentRowSpacing ?? 10}px`,
-                  }}
-                >
-                  {/* Header Style: USE_PIC_HEADER vs DIGITAL_HEADER */}
-                  {layoutConfig.headerStyle === 'USE_PIC_HEADER' ? (
-                    /* Picture Header: Printed letterhead has branding. Show sleek estimate badge with date & quote ID */
-                    <div className="flex flex-wrap items-center justify-between gap-3 border-b-2 border-[#F5B738]/60 pb-3 pt-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm sm:text-base font-black text-[#F5B738] tracking-widest uppercase">
-                          FABRICATION & GLAZING ESTIMATE
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2 font-mono text-xs flex-wrap">
-                        {rateListEffectiveDate && (
-                          <span className="px-2.5 py-1 rounded bg-emerald-950/90 border border-emerald-500/50 text-emerald-300 font-bold">
-                            Rates W.E.F: {rateListEffectiveDate}
-                          </span>
+                      key={pageIdx}
+                      className="boss-a4-scale-outer relative mx-auto shrink-0 overflow-hidden rounded-2xl shadow-2xl"
+                      style={{
+                        width: `${Math.round(794 * effectiveA4Scale)}px`,
+                        height: `${Math.round(1123 * effectiveA4Scale)}px`,
+                      }}
+                    >
+                      <div
+                        id={pageIdx === 0 ? 'boss-official-a4-quotation-sheet' : undefined}
+                        className="relative overflow-hidden rounded-2xl bg-[#0D1118] border-2 border-[#F5B738] flex flex-col justify-between"
+                        style={{
+                          width: '794px',
+                          height: '1123px',
+                          transform: `scale(${effectiveA4Scale})`,
+                          transformOrigin: 'top left',
+                          aspectRatio: '210 / 297',
+                          padding: 0,
+                        }}
+                      >
+                        {/* Subtle centered non-stretched watermark strictly inside content body (never overlapping header) */}
+                        {layoutConfig.showLetterheadBackground && safeLetterheadBgUrl && (
+                          <div
+                            className="pointer-events-none select-none absolute inset-x-6 z-0 flex items-center justify-center"
+                            style={{ top: '126px', bottom: '56px' }}
+                          >
+                            <img
+                              src={safeLetterheadBgUrl}
+                              onError={() => {
+                                if (
+                                  !letterheadImgFailed &&
+                                  letterheadBgUrl !== bossLetterheadCleanImg
+                                ) {
+                                  setLetterheadImgFailed(true);
+                                } else {
+                                  setBundledLetterheadImgFailed(true);
+                                }
+                              }}
+                              alt="Official Letterhead Watermark"
+                              style={{ opacity: subtleWatermarkOpacity }}
+                              className="max-w-full max-h-full w-auto h-auto object-contain"
+                            />
+                          </div>
                         )}
-                        <span className="px-2.5 py-1 rounded bg-[#0C1017]/90 border border-amber-500/40 text-amber-300 font-bold">
-                          Date: {new Date().toLocaleDateString('en-GB')}
-                        </span>
-                        <span className="px-2.5 py-1 rounded bg-amber-500/20 border border-amber-500/40 text-[#F5B738] font-black">
-                          {quoteRefNumber}
-                        </span>
-                      </div>
-                    </div>
-                  ) : (
-                    /* Digital Header: Full company logo and contact info */
-                    <div className="flex flex-wrap items-center justify-between gap-3 border-b-2 border-[#F5B738]/60 pb-4">
-                      <div className="flex items-center gap-3.5">
-                        <div className="w-16 h-16 rounded-xl bg-[#0C0F14] border-2 border-[#F5B738] p-1 flex items-center justify-center shadow-md shrink-0 overflow-hidden">
-                          <img
-                            src={activeShopLogoUrl}
-                            onError={() => setShopLogoImgFailed(true)}
-                            alt="Shop / Company Logo"
-                            className="w-full h-full object-contain rounded-lg"
-                          />
-                        </div>
-                        <div>
-                          <h2 className="text-lg sm:text-xl font-black text-[#F5B738] tracking-wide">
-                            {companyName || 'BOSS ALUMINIUM & GLASS'}
-                          </h2>
-                          <p className="text-xs text-amber-100 font-semibold">{companyTagline}</p>
-                          <p className="text-[11px] text-slate-200">
-                            Phone: {companyPhone} · Factory: {companyAddress}
-                            {companyNtn?.trim() ? ` · NTN: ${companyNtn.trim()}` : ''}
-                          </p>
-                        </div>
-                      </div>
-                      <div className="text-right font-mono text-xs space-y-1">
-                        <div className="text-[#F5B738] font-black text-sm">OFFICIAL QUOTATION</div>
-                        <div className="flex items-center justify-end gap-1.5 flex-wrap">
-                          {rateListEffectiveDate && (
-                            <span className="px-2 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/50 text-emerald-300 font-bold">
-                              Rates W.E.F: {rateListEffectiveDate}
-                            </span>
-                          )}
-                          <span className="px-2 py-0.5 rounded bg-[#0C1017]/90 border border-amber-500/40 text-slate-200 font-semibold">
-                            Date: {new Date().toLocaleDateString('en-GB')}
-                          </span>
-                          <span className="px-2.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-[#F5B738] font-black">
-                            {quoteRefNumber}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  )}
 
-                  {/* Customer Details Box */}
-                  <div className="p-3 rounded-lg bg-[#0C0F14]/70 backdrop-blur-[1px] border border-slate-700/80 flex flex-wrap items-center justify-between text-xs">
-                    <div>
-                      <span className="text-slate-300">Customer:</span>{' '}
-                      <strong className="text-white">{customerName || 'Valued Client'}</strong>{' '}
-                      {customerPhone && `(${customerPhone})`}
-                    </div>
-                    <div className="font-mono text-amber-300">
-                      Color: {normalizeOfficialColor(ctxColor)} · Gauge: {formatGaugeLabel(ctxGauge)} · Frame: {ctxFrameType}
-                    </div>
-                  </div>
+                        <div
+                          className="relative z-10 flex-1 flex flex-col justify-between h-full"
+                          style={{
+                            paddingTop: '14px',
+                            paddingLeft: `${layoutConfig.innerFrameMargin ?? 16}px`,
+                            paddingRight: `${layoutConfig.innerFrameMargin ?? 16}px`,
+                            paddingBottom: '12px',
+                          }}
+                        >
+                          {/* Top Content Group */}
+                          <div
+                            className="w-full flex flex-col"
+                            style={{
+                              gap: `${Math.min(12, layoutConfig.contentRowSpacing ?? 10)}px`,
+                            }}
+                          >
+                            {/* Clean Fixed-Height Non-Overlapping Top Letterhead Banner */}
+                            <div className="bg-[#0B101A]/95 rounded-xl px-3.5 py-2.5 border-b-2 border-[#F5B738]/75 grid grid-cols-[minmax(0,1.25fr)_minmax(0,0.95fr)] items-center gap-3 min-h-[96px]">
+                              <div className="flex items-center gap-3 min-w-0">
+                                <div className="w-14 h-14 rounded-xl bg-[#0C0F14] border-2 border-[#F5B738] p-1 flex items-center justify-center shadow-md shrink-0 overflow-hidden">
+                                  <img
+                                    src={activeShopLogoUrl}
+                                    onError={() => setShopLogoImgFailed(true)}
+                                    alt="Shop / Company Logo"
+                                    className="w-full h-full object-contain rounded-lg"
+                                  />
+                                </div>
+                                <div className="min-w-0">
+                                  <h2 className="text-lg font-black text-[#F5B738] tracking-wide truncate">
+                                    {companyName || 'BOSS ALUMINIUM & GLASS'}
+                                  </h2>
+                                  <p className="text-[11px] text-amber-100 font-semibold truncate">
+                                    {companyTagline}
+                                  </p>
+                                  <p className="text-[10.5px] text-slate-200 line-clamp-2 leading-snug">
+                                    Phone: {companyPhone} · Factory: {companyAddress}
+                                    {companyNtn?.trim() ? ` · NTN: ${companyNtn.trim()}` : ''}
+                                  </p>
+                                </div>
+                              </div>
 
-                  {/* Cost Breakdown Table */}
-                  <div className="w-full max-w-full border border-slate-700/80 rounded-xl overflow-x-auto bg-[#0C0F14]/70 backdrop-blur-[1px]">
-                    <table className="w-full min-w-[420px] text-left text-[11px] sm:text-xs">
-                      <thead className="bg-[#1C222B]/85 text-amber-300">
-                        <tr>
-                          <th className="py-2 px-3">Section / Item</th>
-                          <th className="py-2 px-3 text-center">Bars</th>
-                          <th className="py-2 px-3 text-center">Feet</th>
-                          <th className="py-2 px-3 text-right">Rate/ft</th>
-                          <th className="py-2 px-3 text-right">Amount</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800/80 font-mono">
-                        {activeQuote.aluminiumRows.map((row, idx) => (
-                          <tr key={idx}>
-                            <td className="py-2 px-3 text-white font-sans">
-                              {resolveSectionLabel(row.section)}{' '}
-                              <span className="text-slate-300 font-mono">({formatGaugeLabel(row.gauge)})</span>
-                            </td>
-                            <td className="py-2 px-3 text-center text-slate-200">{row.bars}</td>
-                            <td className="py-2 px-3 text-center text-slate-200">{row.totalFt}</td>
-                            <td className="py-2 px-3 text-right text-slate-200 tabular-nums">
-                              Rs {Math.round(row.ratePerFt).toLocaleString()}
-                            </td>
-                            <td className="py-2 px-3 text-right font-bold text-[#F5B738] tabular-nums">
-                              Rs {Math.round(row.cost).toLocaleString()}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                              <div className="text-right font-mono text-[11px] space-y-1 min-w-0">
+                                <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                                  <span className="text-[#F5B738] font-black text-sm">
+                                    OFFICIAL QUOTATION
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded bg-slate-800 border border-[#F5B738]/50 text-[#FDE68A] font-bold text-[10px]">
+                                    Page {pageIdx + 1} of {totalDomPages}
+                                  </span>
+                                </div>
+                                <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                                  {rateListEffectiveDate && (
+                                    <span className="px-2 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/50 text-emerald-300 font-bold text-[10px]">
+                                      Rates W.E.F: {rateListEffectiveDate}
+                                    </span>
+                                  )}
+                                  <span className="px-2 py-0.5 rounded bg-[#0C1017] border border-amber-500/40 text-slate-200 font-semibold text-[10px]">
+                                    Date: {new Date().toLocaleDateString('en-GB')}
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-[#F5B738] font-black text-[10px]">
+                                    {quoteRefNumber}
+                                  </span>
+                                </div>
+                                <div className="text-[10.5px] text-slate-200 truncate">
+                                  Customer: <strong className="text-white">{customerName || 'Valued Client'}</strong>
+                                  {customerPhone ? ` (${customerPhone})` : ''}
+                                </div>
+                              </div>
+                            </div>
 
-                  {/* Summary Totals with Discount (%) instead of Markup (%) */}
-                  <div className="p-4 rounded-xl bg-[#0C0F14]/75 backdrop-blur-[1px] border border-slate-700/80 space-y-2 text-xs font-mono">
-                    <div className="flex justify-between">
-                      <span className="text-slate-300">Aluminium Gross Total:</span>
-                      <span className="text-white font-bold">
-                        Rs {Math.round(activeQuote.alumTotal).toLocaleString()}
-                      </span>
+                            {/* Customer & Spec Details Bar */}
+                            <div className="px-3 py-2 rounded-lg bg-[#0C0F14]/90 border border-slate-700/80 flex items-center justify-between gap-2 text-[11px]">
+                              <div className="truncate">
+                                <span className="text-slate-300">Customer:</span>{' '}
+                                <strong className="text-white">
+                                  {customerName || 'Valued Client'}
+                                </strong>{' '}
+                                {customerPhone && `(${customerPhone})`}
+                              </div>
+                              <div className="font-mono text-amber-300 shrink-0">
+                                Color: {normalizeOfficialColor(ctxColor)} · Gauge:{' '}
+                                {formatGaugeLabel(ctxGauge)} · Frame: {ctxFrameType}
+                              </div>
+                            </div>
+
+                            {/* Fixed-Width Aligned Cost Breakdown Table */}
+                            {(pg.rows.length > 0 || pageIdx === 0) && (
+                              <div className="w-full border border-slate-700/85 rounded-xl overflow-hidden bg-[#0C0F14]/90">
+                                <table className="w-full table-fixed border-collapse text-left text-[11px]">
+                                  <colgroup>
+                                    <col style={{ width: '44%' }} />
+                                    <col style={{ width: '10%' }} />
+                                    <col style={{ width: '12%' }} />
+                                    <col style={{ width: '16%' }} />
+                                    <col style={{ width: '18%' }} />
+                                  </colgroup>
+                                  <thead className="bg-[#1C222B] text-amber-300">
+                                    <tr>
+                                      <th className="py-2 px-2.5 border-b border-r border-slate-700/80">
+                                        Section / Item
+                                      </th>
+                                      <th className="py-2 px-2 text-center border-b border-r border-slate-700/80">
+                                        Bars
+                                      </th>
+                                      <th className="py-2 px-2 text-center border-b border-r border-slate-700/80">
+                                        Feet
+                                      </th>
+                                      <th className="py-2 px-2.5 text-right border-b border-r border-slate-700/80">
+                                        Rate/ft
+                                      </th>
+                                      <th className="py-2 px-2.5 text-right border-b border-slate-700/80">
+                                        Amount
+                                      </th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="font-mono">
+                                    {pg.rows.map((row, idx) => (
+                                      <tr key={idx} className="border-b border-slate-800/85 last:border-b-0">
+                                        <td className="py-1.5 px-2.5 text-white font-sans truncate border-r border-slate-800/85">
+                                          {resolveSectionLabel(row.section)}{' '}
+                                          <span className="text-slate-300 font-mono">
+                                            ({formatGaugeLabel(row.gauge)})
+                                          </span>
+                                        </td>
+                                        <td className="py-1.5 px-2 text-center text-slate-200 border-r border-slate-800/85">
+                                          {row.bars}
+                                        </td>
+                                        <td className="py-1.5 px-2 text-center text-slate-200 border-r border-slate-800/85">
+                                          {row.totalFt}
+                                        </td>
+                                        <td className="py-1.5 px-2.5 text-right text-slate-200 tabular-nums border-r border-slate-800/85">
+                                          Rs {Math.round(row.ratePerFt).toLocaleString()}
+                                        </td>
+                                        <td className="py-1.5 px-2.5 text-right font-bold text-[#F5B738] tabular-nums">
+                                          Rs {Math.round(row.cost).toLocaleString()}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+
+                            {/* Summary Totals ONLY on the Final Page */}
+                            {pg.showTotals && (
+                              <div className="p-3.5 rounded-xl bg-[#0C0F14]/90 border border-slate-700/85 space-y-1.5 text-xs font-mono">
+                                <div className="flex justify-between">
+                                  <span className="text-slate-300">Aluminium Gross Total:</span>
+                                  <span className="text-white font-bold">
+                                    Rs {Math.round(activeQuote.alumTotal).toLocaleString()}
+                                  </span>
+                                </div>
+                                {layoutConfig.showDiscountRow && (
+                                  <div className="flex justify-between text-emerald-400">
+                                    <span>Discount ({markupPct}%):</span>
+                                    <span className="font-bold">
+                                      - Rs{' '}
+                                      {Math.round(
+                                        Math.max(
+                                          0,
+                                          activeQuote.alumTotal - activeQuote.alumWithMarkup
+                                        )
+                                      ).toLocaleString()}
+                                    </span>
+                                  </div>
+                                )}
+                                <div className="flex justify-between border-t border-slate-800 pt-1">
+                                  <span className="text-amber-300 font-semibold">
+                                    Aluminium Net Total (After Discount):
+                                  </span>
+                                  <span className="text-[#F5B738] font-bold">
+                                    Rs {Math.round(activeQuote.alumWithMarkup).toLocaleString()}
+                                  </span>
+                                </div>
+                                {layoutConfig.showHardwareRow && (
+                                  <div className="flex justify-between">
+                                    <span className="text-slate-300">
+                                      Hardware ({activeQuote.totalUnits} units × Rs {hardwareRate}):
+                                    </span>
+                                    <span className="text-white">
+                                      Rs {Math.round(activeQuote.hardwareTotal).toLocaleString()}
+                                    </span>
+                                  </div>
+                                )}
+                                {activeQuote.glassLines.map((gl, idx) => (
+                                  <div key={idx} className="flex justify-between">
+                                    <span className="text-slate-300">
+                                      {gl.description} ({gl.sqft.toFixed(1)} sq.ft @ Rs {gl.rate}):
+                                    </span>
+                                    <span className="text-white">
+                                      Rs {Math.round(gl.total).toLocaleString()}
+                                    </span>
+                                  </div>
+                                ))}
+                                {layoutConfig.showTransportRow && activeQuote.transportRent > 0 && (
+                                  <div className="flex justify-between">
+                                    <span className="text-slate-300">Transport Rent:</span>
+                                    <span className="text-white">
+                                      Rs {Math.round(activeQuote.transportRent).toLocaleString()}
+                                    </span>
+                                  </div>
+                                )}
+                                {layoutConfig.showLabourRow && activeQuote.labourCost > 0 && (
+                                  <div className="flex justify-between">
+                                    <span className="text-slate-300">Labour / Installation:</span>
+                                    <span className="text-white">
+                                      Rs {Math.round(activeQuote.labourCost).toLocaleString()}
+                                    </span>
+                                  </div>
+                                )}
+                                <div className="border-t border-[#F5B738]/60 pt-2 flex items-center justify-between text-base font-black text-[#F5B738]">
+                                  <span>NET GRAND TOTAL:</span>
+                                  <span className="tabular-nums">
+                                    Rs {Math.round(activeQuote.grandTotal).toLocaleString()}
+                                  </span>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Page Footer pinned to bottom */}
+                          <div className="mt-auto pt-2.5 border-t border-[#F5B738]/35 flex items-end justify-between gap-4 text-[10.5px] text-slate-300 bg-[#0B101A]/90 px-2 py-1 rounded">
+                            {pg.showTotals ? (
+                              <>
+                                <div className="max-w-lg">
+                                  <strong className="text-[#F5B738]">Terms & Conditions:</strong>{' '}
+                                  {layoutConfig.quotationFooterTerms}
+                                </div>
+                                <div className="text-right font-semibold text-amber-200 border-t border-amber-400/50 pt-1 shrink-0">
+                                  {layoutConfig.quotationSignatureLabel}
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                <div className="text-slate-400">
+                                  Continued on Page {pageIdx + 2} of {totalDomPages}...
+                                </div>
+                                <div className="font-mono font-bold text-[#F5B738]">
+                                  Page {pageIdx + 1} of {totalDomPages}
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
                     </div>
-                    {layoutConfig.showDiscountRow && (
-                      <div className="flex justify-between text-emerald-400">
-                        <span>Discount ({markupPct}%):</span>
-                        <span className="font-bold">
-                          - Rs{' '}
-                          {Math.round(
-                            Math.max(0, activeQuote.alumTotal - activeQuote.alumWithMarkup)
-                          ).toLocaleString()}
-                        </span>
-                      </div>
-                    )}
-                    <div className="flex justify-between border-t border-slate-800 pt-1">
-                      <span className="text-amber-300 font-semibold">
-                        Aluminium Net Total (After Discount):
-                      </span>
-                      <span className="text-[#F5B738] font-bold">
-                        Rs {Math.round(activeQuote.alumWithMarkup).toLocaleString()}
-                      </span>
-                    </div>
-                    {layoutConfig.showHardwareRow && (
-                      <div className="flex justify-between">
-                        <span className="text-slate-300">
-                          Hardware ({activeQuote.totalUnits} units × Rs {hardwareRate}):
-                        </span>
-                        <span className="text-white">
-                          Rs {Math.round(activeQuote.hardwareTotal).toLocaleString()}
-                        </span>
-                      </div>
-                    )}
-                    {activeQuote.glassLines.map((gl, idx) => (
-                      <div key={idx} className="flex justify-between">
-                        <span className="text-slate-300">
-                          {gl.description} ({gl.sqft.toFixed(1)} sq.ft @ Rs {gl.rate}):
-                        </span>
-                        <span className="text-white">
-                          Rs {Math.round(gl.total).toLocaleString()}
-                        </span>
-                      </div>
-                    ))}
-                    {layoutConfig.showTransportRow && activeQuote.transportRent > 0 && (
-                      <div className="flex justify-between">
-                        <span className="text-slate-300">Transport Rent:</span>
-                        <span className="text-white">
-                          Rs {Math.round(activeQuote.transportRent).toLocaleString()}
-                        </span>
-                      </div>
-                    )}
-                    {layoutConfig.showLabourRow && activeQuote.labourCost > 0 && (
-                      <div className="flex justify-between">
-                        <span className="text-slate-300">Labour / Installation:</span>
-                        <span className="text-white">
-                          Rs {Math.round(activeQuote.labourCost).toLocaleString()}
-                        </span>
-                      </div>
-                    )}
-                    <div className="border-t border-[#F5B738]/60 pt-2.5 flex items-center justify-between text-base font-black text-[#F5B738]">
-                      <span>NET GRAND TOTAL:</span>
-                      <span className="tabular-nums">
-                        Rs {Math.round(activeQuote.grandTotal).toLocaleString()}
-                      </span>
-                    </div>
-                  </div>
+                  ))}
                 </div>
-
-                {/* Official Letterhead Footer Terms & Signature pinned to bottom */}
-                <div className="mt-auto pt-3 border-t border-[#F5B738]/30 flex flex-wrap items-end justify-between gap-4 text-[11px] text-slate-300">
-                  <div className="max-w-lg">
-                    <strong className="text-[#F5B738]">Terms & Conditions:</strong>{' '}
-                    {layoutConfig.quotationFooterTerms}
-                  </div>
-                  <div className="text-right font-semibold text-amber-200 border-t border-amber-400/50 pt-1">
-                    {layoutConfig.quotationSignatureLabel}
-                  </div>
-                </div>
-              </div>
-              </div>
-            </div>
+              );
+            })()}
           </div>
         </div>
       )}
@@ -8129,6 +8620,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
             setProfilePreselectedPkg(null);
           }}
           authSession={authSession}
+          onUpdateAuthSession={onUpdateAuthSession}
           clientDeviceId={clientDeviceId}
           cloudAccessInfo={cloudAccessInfo}
           isSyncingCloud={isSyncingCloud}
@@ -8298,42 +8790,42 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
       {printPreviewState && (
         <div className="fixed inset-0 z-50 bg-black/90 backdrop-blur-sm flex items-center justify-center p-0 sm:p-3 no-print">
           <div className="bg-[#202124] border border-slate-700/80 sm:rounded-2xl w-full max-w-6xl h-full sm:h-[90vh] flex flex-col md:flex-row overflow-hidden shadow-2xl">
-            {/* LEFT COLUMN (~70%): Crisp Single-Page A4 Paper Preview Area */}
-            <div className="w-full md:w-[68%] lg:w-[70%] flex-1 md:flex-none bg-[#323639] flex flex-col items-center justify-center p-3 sm:p-6 overflow-auto relative min-h-[42vh]">
-              <div className="w-full flex items-center justify-between gap-2 mb-2.5 sm:mb-3 md:hidden">
+            {/* LEFT COLUMN (~70%): Crisp Multi-Page A4 Paper Preview Area */}
+            <div className="w-full md:w-[68%] lg:w-[70%] flex-1 md:flex-none bg-[#323639] flex flex-col items-center p-3 sm:p-6 overflow-y-auto relative min-h-[42vh] gap-4">
+              <div className="w-full flex items-center justify-between gap-2 md:hidden shrink-0">
                 <span className="text-[11px] font-bold text-slate-300 truncate">
                   {printPreviewState.title}
                 </span>
                 <span className="px-2 py-0.5 rounded bg-black/40 text-[10px] font-semibold text-slate-200 shrink-0">
-                  A4 · 1 sheet
+                  A4 · {printPreviewState.previewImageUrls.length} sheet
+                  {printPreviewState.previewImageUrls.length > 1 ? 's' : ''}
                 </span>
               </div>
 
-              {/* A4 Sheet Surface (210:297 Portrait Fit) */}
-              <div className="bg-[#0D1118] rounded shadow-[0_14px_45px_rgba(0,0,0,0.65)] ring-1 ring-white/15 p-1.5 sm:p-2 max-w-full max-h-[54vh] md:max-h-[80vh] aspect-[210/297] flex items-center justify-center overflow-hidden">
-                {isValidImageSrc(printPreviewState.previewImageUrl) ? (
-                  <img
-                    src={printPreviewState.previewImageUrl}
-                    onError={() =>
-                      setPrintPreviewState((prev) =>
-                        prev ? { ...prev, previewImageUrl: '' } : null
-                      )
-                    }
-                    alt="A4 Print Preview"
-                    className="w-full h-full object-contain rounded-sm"
-                  />
-                ) : (
-                  <div className="text-center text-xs text-slate-400 px-4">
-                    A4 Preview PDF ready hai — Print / Save PDF par click karein.
+              {printPreviewState.previewImageUrls.length > 0 ? (
+                printPreviewState.previewImageUrls.map((pageImgUrl, idx) => (
+                  <div key={idx} className="flex flex-col items-center gap-1.5 w-full shrink-0">
+                    <div className="bg-[#0D1118] rounded shadow-[0_14px_45px_rgba(0,0,0,0.65)] ring-1 ring-white/15 p-1.5 sm:p-2 max-w-full max-h-[62vh] md:max-h-[76vh] aspect-[210/297] flex items-center justify-center overflow-hidden">
+                      <img
+                        src={pageImgUrl}
+                        alt={`A4 Print Preview Page ${idx + 1}`}
+                        className="w-full h-full object-contain rounded-sm"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2 text-[11px] font-medium text-slate-300 bg-[#202124]/90 px-3 py-0.5 rounded-full border border-slate-700/70">
+                      <span>
+                        Page {idx + 1} of {printPreviewState.previewImageUrls.length}
+                      </span>
+                      <span className="text-slate-500">·</span>
+                      <span>A4 Portrait</span>
+                    </div>
                   </div>
-                )}
-              </div>
-
-              <div className="mt-2.5 flex items-center gap-2 text-[11px] font-medium text-slate-300 bg-[#202124]/90 px-3 py-1 rounded-full border border-slate-700/70">
-                <span>Page 1 of 1</span>
-                <span className="text-slate-500">·</span>
-                <span>Single-Page A4 Fit</span>
-              </div>
+                ))
+              ) : (
+                <div className="text-center text-xs text-slate-400 px-4 my-auto">
+                  A4 Preview PDF ready hai — Print / Save PDF par click karein.
+                </div>
+              )}
             </div>
 
             {/* RIGHT COLUMN (~30%): Chrome Print Settings & Actions Sidebar */}
@@ -8346,7 +8838,9 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                       <h3 className="text-base font-bold text-white tracking-tight">Print</h3>
                     </div>
                     <p className="text-xs text-slate-400 mt-0.5 truncate">
-                      1 sheet of paper · {printPreviewState.title}
+                      {printPreviewState.previewImageUrls.length} sheet
+                      {printPreviewState.previewImageUrls.length > 1 ? 's' : ''} of paper ·{' '}
+                      {printPreviewState.title}
                     </p>
                   </div>
                   <button
@@ -8375,7 +8869,8 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                   <div className="grid grid-cols-3 items-center gap-2">
                     <span className="text-slate-400 font-medium">Pages</span>
                     <div className="col-span-2 px-2.5 py-2 rounded-lg bg-[#292A2D] border border-slate-700 text-slate-100 font-medium">
-                      All (1 page)
+                      All ({printPreviewState.previewImageUrls.length}{' '}
+                      {printPreviewState.previewImageUrls.length > 1 ? 'pages' : 'page'})
                     </div>
                   </div>
                   <div className="grid grid-cols-3 items-center gap-2">
@@ -8387,7 +8882,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                   <div className="grid grid-cols-3 items-center gap-2">
                     <span className="text-slate-400 font-medium">Layout</span>
                     <div className="col-span-2 px-2.5 py-2 rounded-lg bg-[#292A2D] border border-slate-700 text-slate-100 font-medium">
-                      Portrait · Fit to 1 page
+                      Portrait · A4 Multi-Page Fit
                     </div>
                   </div>
                 </div>
@@ -8434,7 +8929,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                   type="button"
                   onClick={async () => {
                     const result = await triggerNativeOrIframePrint(
-                      printPreviewState.previewImageUrl,
+                      printPreviewState.previewImageUrls,
                       printPreviewState.title
                     );
                     if (result === 'fallback_needed') {
