@@ -389,12 +389,12 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
         {/* Header */}
         <div className="flex items-start sm:items-center justify-between gap-2.5 border-b border-slate-700/80 pb-3 flex-wrap">
           <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
-            <div className="w-10 h-10 rounded-full bg-gradient-to-br from-amber-500 to-yellow-600 border-2 border-white/25 shadow-lg p-0.5 flex items-center justify-center shrink-0 overflow-hidden">
+            <div className="w-10 h-10 rounded-full aspect-square bg-[#0C0F14] border-2 border-[#F5B738] p-0.5 flex items-center justify-center shrink-0 overflow-hidden shadow-lg">
               <img
                 src={safeLogoSrc}
                 onError={() => setLogoImgFailed(true)}
                 alt="Boss Aluminium"
-                className="w-full h-full object-contain rounded-full"
+                className="w-full h-full object-cover rounded-full aspect-square"
               />
             </div>
             <div className="min-w-0 flex-1">

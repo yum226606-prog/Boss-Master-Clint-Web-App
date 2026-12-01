@@ -1123,12 +1123,12 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
         {/* Modal Header (Strictly NO Device ID / IP / MAC / UUID shown) */}
         <div className="px-4 py-3 bg-gradient-to-r from-slate-900 via-slate-800 to-slate-900 border-b border-[#F5B738]/40 flex items-center justify-between gap-2.5 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-[#0C0F14] border-2 border-[#F5B738] p-0.5 flex items-center justify-center shrink-0 overflow-hidden">
+            <div className="w-10 h-10 rounded-full aspect-square bg-[#0C0F14] border-2 border-[#F5B738] p-0.5 flex items-center justify-center shrink-0 overflow-hidden">
               <img
                 src={activeShopLogo}
                 onError={() => markImgBroken('logo')}
                 alt="Shop Logo"
-                className="w-full h-full object-contain rounded-lg"
+                className="w-full h-full object-cover rounded-full aspect-square"
               />
             </div>
             <div className="min-w-0">
@@ -1761,12 +1761,12 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
                 <div className="p-3 rounded-xl bg-[#14181F] border border-slate-800 space-y-2">
                   <div className="text-[11px] font-bold text-[#F5B738]">Shop Logo</div>
                   <div className="flex items-center gap-2.5">
-                    <div className="w-12 h-12 rounded-xl bg-[#0C0F14] border-2 border-[#F5B738] p-1 flex items-center justify-center shrink-0 overflow-hidden">
+                    <div className="w-12 h-12 rounded-full aspect-square bg-[#0C0F14] border-2 border-[#F5B738] p-0.5 flex items-center justify-center shrink-0 overflow-hidden">
                       <img
                         src={activeShopLogo}
                         onError={() => markImgBroken('logo')}
                         alt="Shop Logo"
-                        className="w-full h-full object-contain"
+                        className="w-full h-full object-cover rounded-full aspect-square"
                       />
                     </div>
                     <label className="boss-flat-btn flex-1 py-2 px-2.5 rounded-lg bg-[#0C1017] border border-slate-700 hover:border-[#F5B738] text-center font-bold cursor-pointer">

@@ -37,7 +37,7 @@ export function getTrialDurationMs(masterCfg?: Record<string, any> | null): numb
       masterCfg?.layoutConfig?.trialDays ??
       2
   );
-  const days = Number.isFinite(rawDays) && rawDays > 0 ? Math.min(3650, rawDays) : 2;
+  const days = Number.isFinite(rawDays) && rawDays > 0 ? Math.min(2, rawDays) : 2;
   return Math.round(days * 24 * 60 * 60 * 1000);
 }
 

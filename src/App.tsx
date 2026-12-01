@@ -3315,14 +3315,16 @@ export default function App() {
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     let lastAutoSyncMs = 0;
 
-    const triggerDebouncedSync = (delayMs = 600) => {
+    const triggerDebouncedSync = (delayMs = 2000) => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       if (isManualLoggedOut()) return;
+      const now = Date.now();
+      if (now - lastAutoSyncMs < 5000) return;
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         lastAutoSyncMs = Date.now();
         syncFromSupabaseRef.current?.({ forceRates: false, silent: true, isManual: false });
-      }, delayMs);
+      }, Math.max(1500, delayMs));
     };
 
     const hasMeaningfulUserChange = (payload: any): boolean => {
@@ -3469,9 +3471,11 @@ export default function App() {
 
     const handleVisibleOrFocus = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      // Immediate <1s check on resume/focus for Admin delete, block, or session update
+      const now = Date.now();
+      if (now - lastAutoSyncMs < 5000) return;
+      lastAutoSyncMs = now;
       verifySingleDeviceSessionOnline();
-      triggerDebouncedSync(100);
+      triggerDebouncedSync(2000);
     };
 
     window.addEventListener('focus', handleVisibleOrFocus);

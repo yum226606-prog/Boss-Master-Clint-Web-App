@@ -1530,23 +1530,17 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
       ctx.lineWidth = 4;
       ctx.strokeRect(16, 16, width - 32, a4PageHeight - 32);
 
-      // Left Shop Logo Badge
+      // Left Shop Logo Badge (strictly circular)
       if (logoImg) {
         const bx = 38;
         const by = 32;
         const bs = 84;
-        const r = 14;
+        const cx = bx + bs / 2;
+        const cy = by + bs / 2;
+        const radius = bs / 2;
         const drawBadgePath = () => {
           ctx.beginPath();
-          ctx.moveTo(bx + r, by);
-          ctx.lineTo(bx + bs - r, by);
-          ctx.quadraticCurveTo(bx + bs, by, bx + bs, by + r);
-          ctx.lineTo(bx + bs, by + bs - r);
-          ctx.quadraticCurveTo(bx + bs, by + bs, bx + bs - r, by + bs);
-          ctx.lineTo(bx + r, by + bs);
-          ctx.quadraticCurveTo(bx, by + bs, bx, by + bs - r);
-          ctx.lineTo(bx, by + r);
-          ctx.quadraticCurveTo(bx, by, bx + r, by);
+          ctx.arc(cx, cy, radius, 0, Math.PI * 2);
           ctx.closePath();
         };
         ctx.save();
@@ -1554,13 +1548,12 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
         ctx.fillStyle = '#0C0F14';
         ctx.fill();
         ctx.clip();
-        const pad = 6;
         const iw = logoImg.naturalWidth || logoImg.width || bs;
         const ih = logoImg.naturalHeight || logoImg.height || bs;
-        const scale = Math.min((bs - pad * 2) / iw, (bs - pad * 2) / ih);
+        const scale = Math.max(bs / iw, bs / ih);
         const dw = iw * scale;
         const dh = ih * scale;
-        ctx.drawImage(logoImg, bx + (bs - dw) / 2, by + (bs - dh) / 2, dw, dh);
+        ctx.drawImage(logoImg, cx - dw / 2, cy - dh / 2, dw, dh);
         ctx.restore();
         ctx.strokeStyle = '#F5B738';
         ctx.lineWidth = 3;
@@ -2339,18 +2332,12 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
       const bx = 38;
       const by = 32;
       const bs = 84;
-      const r = 14;
+      const cx = bx + bs / 2;
+      const cy = by + bs / 2;
+      const radius = bs / 2;
       const drawBadgePath = () => {
         ctx.beginPath();
-        ctx.moveTo(bx + r, by);
-        ctx.lineTo(bx + bs - r, by);
-        ctx.quadraticCurveTo(bx + bs, by, bx + bs, by + r);
-        ctx.lineTo(bx + bs, by + bs - r);
-        ctx.quadraticCurveTo(bx + bs, by + bs, bx + bs - r, by + bs);
-        ctx.lineTo(bx + r, by + bs);
-        ctx.quadraticCurveTo(bx, by + bs, bx, by + bs - r);
-        ctx.lineTo(bx, by + r);
-        ctx.quadraticCurveTo(bx, by, bx + r, by);
+        ctx.arc(cx, cy, radius, 0, Math.PI * 2);
         ctx.closePath();
       };
       ctx.save();
@@ -2358,13 +2345,12 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
       ctx.fillStyle = '#0C0F14';
       ctx.fill();
       ctx.clip();
-      const pad = 6;
       const iw = logoImg.naturalWidth || logoImg.width || bs;
       const ih = logoImg.naturalHeight || logoImg.height || bs;
-      const scale = Math.min((bs - pad * 2) / iw, (bs - pad * 2) / ih);
+      const scale = Math.max(bs / iw, bs / ih);
       const dw = iw * scale;
       const dh = ih * scale;
-      ctx.drawImage(logoImg, bx + (bs - dw) / 2, by + (bs - dh) / 2, dw, dh);
+      ctx.drawImage(logoImg, cx - dw / 2, cy - dh / 2, dw, dh);
       ctx.restore();
       ctx.strokeStyle = '#F5B738';
       ctx.lineWidth = 3;
@@ -2915,12 +2901,12 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
             onClick={() => onSelectTab('WINDOWS')}
             className="flex items-center gap-2 sm:gap-2.5 min-w-0 cursor-pointer flex-1"
           >
-            <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-xl bg-[#0C0F14] border-2 border-[#F5B738] p-1 flex items-center justify-center shrink-0 shadow-sm overflow-hidden">
+            <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-full aspect-square bg-[#0C0F14] border-2 border-[#F5B738] p-0.5 flex items-center justify-center shrink-0 shadow-sm overflow-hidden">
               <img
                 src={safeMainLogoUrl}
                 onError={() => setMainLogoImgFailed(true)}
                 alt="Boss Aluminium Lion Emblem"
-                className="w-full h-full object-contain rounded-lg"
+                className="w-full h-full object-cover rounded-full aspect-square"
               />
             </div>
             <div className="min-w-0 flex-1 space-y-0.5">
@@ -6099,13 +6085,18 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                   </p>
                 </div>
 
-                <div className="flex items-center gap-3">
+                <div className="flex items-center gap-2.5">
                   <button
                     type="button"
                     onClick={() =>
                       onUpdateLayoutConfig?.({
                         ...layoutConfig,
                         sheetFitPreset: 'BEST_FIT',
+                        showLetterheadBackground: true,
+                        headerStyle: 'USE_PIC_HEADER',
+                        topHeaderOffset: 16,
+                        backgroundDarkness: 25,
+                        backgroundFitStyle: 'FILL',
                       })
                     }
                     className={`text-xs font-bold transition-colors cursor-pointer ${
@@ -6122,6 +6113,10 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                       onUpdateLayoutConfig?.({
                         ...layoutConfig,
                         sheetFitPreset: 'DIGITAL',
+                        showLetterheadBackground: false,
+                        headerStyle: 'DIGITAL_HEADER',
+                        topHeaderOffset: 0,
+                        backgroundDarkness: 0,
                       })
                     }
                     className={`text-xs font-bold transition-colors cursor-pointer ${
@@ -6131,6 +6126,24 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                     }`}
                   >
                     Digital
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateLayoutConfig?.({
+                        ...layoutConfig,
+                        showLetterheadBackground: !layoutConfig.showLetterheadBackground,
+                      })
+                    }
+                    className={`boss-flat-btn w-7 h-7 rounded-lg border flex items-center justify-center cursor-pointer transition-colors ${
+                      layoutConfig.showLetterheadBackground
+                        ? 'bg-[#F5B738]/20 border-[#F5B738] text-[#F5B738]'
+                        : 'bg-[#141A24] border-slate-700 text-slate-400 hover:text-white'
+                    }`}
+                    title={layoutConfig.showLetterheadBackground ? 'Hide Picture Background' : 'Show Picture Background'}
+                    aria-label="Toggle Picture Background Visibility"
+                  >
+                    {layoutConfig.showLetterheadBackground ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
                   </button>
                   <button
                     type="button"
@@ -6684,7 +6697,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                           backgroundColor: '#0B132B',
                         }}
                       >
-                        {/* Full-Bleed Luxury Letterhead Frame with Brightness & Opacity */}
+                        {/* Full-Bleed Luxury Letterhead Frame with Brightness, Opacity, Fit Style & Contrast Overlay */}
                         {layoutConfig.showLetterheadBackground && safeLetterheadBgUrl && (
                           <div
                             className="pointer-events-none select-none absolute inset-0 z-0 overflow-hidden"
@@ -6706,7 +6719,22 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                                 }
                               }}
                               alt="Official Letterhead Frame"
-                              className="w-full h-full object-fill pointer-events-none"
+                              className="w-full h-full pointer-events-none"
+                              style={{
+                                objectFit:
+                                  (layoutConfig.backgroundFitStyle || 'FILL') === 'FILL'
+                                    ? 'fill'
+                                    : layoutConfig.backgroundFitStyle === 'CROP'
+                                    ? 'cover'
+                                    : 'contain',
+                              }}
+                            />
+                            {/* Background Darkness / Contrast Overlay */}
+                            <div
+                              className="absolute inset-0 pointer-events-none"
+                              style={{
+                                backgroundColor: `rgba(5, 7, 11, ${(layoutConfig.backgroundDarkness ?? 32) / 100})`,
+                              }}
                             />
                           </div>
                         )}
@@ -6714,7 +6742,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                         <div
                           className="relative z-10 flex-1 flex flex-col justify-between h-full"
                           style={{
-                            paddingTop: '14px',
+                            paddingTop: `${14 + (layoutConfig.topHeaderOffset ?? 0)}px`,
                             paddingLeft: `${layoutConfig.innerFrameMargin ?? 16}px`,
                             paddingRight: `${layoutConfig.innerFrameMargin ?? 16}px`,
                             paddingBottom: '12px',
@@ -6727,59 +6755,61 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                               gap: `${Math.min(12, layoutConfig.contentRowSpacing ?? 10)}px`,
                             }}
                           >
-                            {/* Clean Fixed-Height Non-Overlapping Top Letterhead Banner */}
-                            <div className="bg-[#0B101A]/95 rounded-xl px-3.5 py-2.5 border-b-2 border-[#F5B738]/75 grid grid-cols-[minmax(0,1.25fr)_minmax(0,0.95fr)] items-center gap-3 min-h-[96px]">
-                              <div className="flex items-center gap-3 min-w-0">
-                                <div className="w-14 h-14 rounded-xl bg-[#0C0F14] border-2 border-[#F5B738] p-1 flex items-center justify-center shadow-md shrink-0 overflow-hidden">
-                                  <img
-                                    src={activeShopLogoUrl}
-                                    onError={() => setShopLogoImgFailed(true)}
-                                    alt="Shop / Company Logo"
-                                    className="w-full h-full object-contain rounded-lg"
-                                  />
+                            {/* Clean Fixed-Height Non-Overlapping Top Letterhead Banner (Rendered only when DIGITAL_HEADER) */}
+                            {(layoutConfig.headerStyle || 'USE_PIC_HEADER') === 'DIGITAL_HEADER' && (
+                              <div className="bg-[#0B101A]/95 rounded-xl px-3.5 py-2.5 border-b-2 border-[#F5B738]/75 grid grid-cols-[minmax(0,1.25fr)_minmax(0,0.95fr)] items-center gap-3 min-h-[96px]">
+                                <div className="flex items-center gap-3 min-w-0">
+                                  <div className="w-14 h-14 rounded-full aspect-square bg-[#0C0F14] border-2 border-[#F5B738] p-0.5 flex items-center justify-center shadow-md shrink-0 overflow-hidden">
+                                    <img
+                                      src={activeShopLogoUrl}
+                                      onError={() => setShopLogoImgFailed(true)}
+                                      alt="Shop / Company Logo"
+                                      className="w-full h-full object-cover rounded-full aspect-square"
+                                    />
+                                  </div>
+                                  <div className="min-w-0">
+                                    <h2 className="text-lg font-black text-[#F5B738] tracking-wide truncate">
+                                      {companyName || 'BOSS ALUMINIUM & GLASS'}
+                                    </h2>
+                                    <p className="text-[11px] text-amber-100 font-semibold truncate">
+                                      {companyTagline}
+                                    </p>
+                                    <p className="text-[10.5px] text-slate-200 line-clamp-2 leading-snug">
+                                      Phone: {companyPhone} · Factory: {companyAddress}
+                                      {companyNtn?.trim() ? ` · NTN: ${companyNtn.trim()}` : ''}
+                                    </p>
+                                  </div>
                                 </div>
-                                <div className="min-w-0">
-                                  <h2 className="text-lg font-black text-[#F5B738] tracking-wide truncate">
-                                    {companyName || 'BOSS ALUMINIUM & GLASS'}
-                                  </h2>
-                                  <p className="text-[11px] text-amber-100 font-semibold truncate">
-                                    {companyTagline}
-                                  </p>
-                                  <p className="text-[10.5px] text-slate-200 line-clamp-2 leading-snug">
-                                    Phone: {companyPhone} · Factory: {companyAddress}
-                                    {companyNtn?.trim() ? ` · NTN: ${companyNtn.trim()}` : ''}
-                                  </p>
-                                </div>
-                              </div>
 
-                              <div className="text-right font-mono text-[11px] space-y-1 min-w-0">
-                                <div className="flex items-center justify-end gap-1.5 flex-wrap">
-                                  <span className="text-[#F5B738] font-black text-sm">
-                                    OFFICIAL QUOTATION
-                                  </span>
-                                  <span className="px-2 py-0.5 rounded bg-slate-800 border border-[#F5B738]/50 text-[#FDE68A] font-bold text-[10px]">
-                                    Page {pageIdx + 1} of {totalDomPages}
-                                  </span>
-                                </div>
-                                <div className="flex items-center justify-end gap-1.5 flex-wrap">
-                                  {rateListEffectiveDate && (
-                                    <span className="px-2 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/50 text-emerald-300 font-bold text-[10px]">
-                                      Rates W.E.F: {rateListEffectiveDate}
+                                <div className="text-right font-mono text-[11px] space-y-1 min-w-0">
+                                  <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                                    <span className="text-[#F5B738] font-black text-sm">
+                                      OFFICIAL QUOTATION
                                     </span>
-                                  )}
-                                  <span className="px-2 py-0.5 rounded bg-[#0C1017] border border-amber-500/40 text-slate-200 font-semibold text-[10px]">
-                                    Date: {new Date().toLocaleDateString('en-GB')}
-                                  </span>
-                                  <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-[#F5B738] font-black text-[10px]">
-                                    {quoteRefNumber}
-                                  </span>
-                                </div>
-                                <div className="text-[10.5px] text-slate-200 truncate">
-                                  Customer: <strong className="text-white">{customerName || 'Valued Client'}</strong>
-                                  {customerPhone ? ` (${customerPhone})` : ''}
+                                    <span className="px-2 py-0.5 rounded bg-slate-800 border border-[#F5B738]/50 text-[#FDE68A] font-bold text-[10px]">
+                                      Page {pageIdx + 1} of {totalDomPages}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                                    {rateListEffectiveDate && (
+                                      <span className="px-2 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/50 text-emerald-300 font-bold text-[10px]">
+                                        Rates W.E.F: {rateListEffectiveDate}
+                                      </span>
+                                    )}
+                                    <span className="px-2 py-0.5 rounded bg-[#0C1017] border border-amber-500/40 text-slate-200 font-semibold text-[10px]">
+                                      Date: {new Date().toLocaleDateString('en-GB')}
+                                    </span>
+                                    <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-[#F5B738] font-black text-[10px]">
+                                      {quoteRefNumber}
+                                    </span>
+                                  </div>
+                                  <div className="text-[10.5px] text-slate-200 truncate">
+                                    Customer: <strong className="text-white">{customerName || 'Valued Client'}</strong>
+                                    {customerPhone ? ` (${customerPhone})` : ''}
+                                  </div>
                                 </div>
                               </div>
-                            </div>
+                            )}
 
                             {/* Customer & Spec Details Bar */}
                             <div className="px-3 py-2 rounded-lg bg-[#0C0F14]/90 border border-slate-700/80 flex items-center justify-between gap-2 text-[11px]">
