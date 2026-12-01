@@ -4277,6 +4277,7 @@ export default function App() {
               onAuthenticated={handleAuthenticated}
               externalNotice={authNotice}
               mainLogoUrl={mainLogoUrl}
+              mobileDownloadConfig={mobileDownloadConfig}
             />
           );
         }

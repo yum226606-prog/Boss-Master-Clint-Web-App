@@ -31,6 +31,7 @@ import {
   X,
 } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { MobileDownloadConfig } from '../types/bossModels';
 import bossLionLogoImg from '../assets/images/boss_lion_logo_1791741005749.jpg';
 import {
   callSupabaseProxy,
@@ -252,6 +253,7 @@ interface ClientAuthModalProps {
   onAuthenticated: (session: ClientAuthSession) => void;
   externalNotice?: string | null;
   mainLogoUrl?: string;
+  mobileDownloadConfig?: MobileDownloadConfig | null;
 }
 
 export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
@@ -259,23 +261,13 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
   onAuthenticated,
   externalNotice,
   mainLogoUrl,
+  mobileDownloadConfig,
 }) => {
   const [activeTab, setActiveTab] = useState<'LOGIN' | 'REGISTER'>('LOGIN');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(externalNotice || null);
   const [showSwitchToRegisterHint, setShowSwitchToRegisterHint] = useState(false);
   const [showSwitchToLoginHint, setShowSwitchToLoginHint] = useState(false);
-  const { isInstalled, isIOS, install } = usePWAInstall();
-  const [showInstallGuideModal, setShowInstallGuideModal] = useState(false);
-
-  const handleInstallAppClick = async () => {
-    const outcome = await install();
-    if (outcome === 'installed') {
-      setInfoMsg('Boss Aluminium & Glass App successfully installed on your device!');
-    } else if (outcome === 'ios-manual' || outcome === 'manual') {
-      setShowInstallGuideModal(true);
-    }
-  };
 
   // Login State
   const [loginIdentifier, setLoginIdentifier] = useState('');
@@ -5428,19 +5420,45 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             </form>
           )}
 
-          {/* Prominent Mobile & Desktop PWA Install Button (hidden only inside installed standalone window) */}
-          {!googleProfileStep && !isInstalled && (
-            <div className="pt-2.5 border-t border-slate-800/80">
-              <button
-                type="button"
-                onClick={handleInstallAppClick}
-                className="boss-flat-btn w-full py-2.5 px-3 rounded-xl bg-gradient-to-r from-[#F5B738] via-amber-400 to-[#F5B738] hover:brightness-105 text-black font-black text-xs flex items-center justify-center gap-2 shadow-lg shadow-amber-500/20 cursor-pointer"
-              >
-                <Download className="w-4 h-4 shrink-0" />
-                <span>Install App</span>
-              </button>
-              <p className="mt-1.5 text-center text-[10px] text-slate-400">
-                1-Tap Install for Mobile &amp; Desktop &bull; Instant Auto-Updates
+          {/* Direct 1-Click Download Buttons for Android APK and Windows Setup (.exe) reading from app_configs */}
+          {!googleProfileStep && (
+            <div className="pt-2.5 border-t border-slate-800/80 space-y-2">
+              <div className="grid grid-cols-2 gap-2">
+                <a
+                  href={mobileDownloadConfig?.androidUrl || mobileDownloadConfig?.androidApkUrl || '#'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="boss-flat-btn py-2 px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] flex items-center justify-center gap-1.5 shadow-md shadow-emerald-900/30 cursor-pointer"
+                  onClick={(e) => {
+                    const url = mobileDownloadConfig?.androidUrl || mobileDownloadConfig?.androidApkUrl;
+                    if (!url) {
+                      e.preventDefault();
+                      setInfoMsg('Android APK download link currently unavailable. Check Admin panel app configuration.');
+                    }
+                  }}
+                >
+                  <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Android APK</span>
+                </a>
+                <a
+                  href={mobileDownloadConfig?.windowsUrl || '#'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="boss-flat-btn py-2 px-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-[11px] flex items-center justify-center gap-1.5 shadow-md shadow-indigo-900/30 cursor-pointer"
+                  onClick={(e) => {
+                    const url = mobileDownloadConfig?.windowsUrl;
+                    if (!url) {
+                      e.preventDefault();
+                      setInfoMsg('Windows Setup (.exe) download link currently unavailable. Check Admin panel app configuration.');
+                    }
+                  }}
+                >
+                  <Monitor className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Windows .exe</span>
+                </a>
+              </div>
+              <p className="text-center text-[10px] text-slate-400">
+                Direct 1-Click Download for Android App &amp; Windows Desktop Setup
               </p>
             </div>
           )}
@@ -5755,117 +5773,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         </div>
       )}
 
-      {/* =================================================================== */}
-      {/* 2-STEP PWA INSTALL INSTRUCTION MODAL (iOS SAFARI / CHROME / EDGE)   */}
-      {/* =================================================================== */}
-      {showInstallGuideModal && (
-        <div
-          className="fixed inset-0 z-[70] bg-[#05070B]/85 backdrop-blur-sm flex items-center justify-center p-3 overflow-y-auto"
-          onClick={() => setShowInstallGuideModal(false)}
-        >
-          <div
-            className="w-full max-w-sm rounded-2xl bg-[#0C1017] border-2 border-[#F5B738] shadow-2xl overflow-hidden my-auto"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="px-4 py-3 bg-gradient-to-r from-[#121822] via-[#171E2B] to-[#121822] border-b border-[#F5B738]/40 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <div className="w-8 h-8 rounded-xl bg-[#F5B738] text-black flex items-center justify-center shrink-0">
-                  <Download className="w-4 h-4" />
-                </div>
-                <div className="min-w-0">
-                  <h2 className="text-xs sm:text-sm font-black text-[#F5B738] truncate">
-                    Install Boss Aluminium App
-                  </h2>
-                  <p className="text-[10px] text-slate-300 truncate">
-                    {isIOS ? 'iPhone / iPad (Safari)' : 'Chrome / Edge / Mobile & Desktop'}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowInstallGuideModal(false)}
-                className="p-1.5 rounded-lg bg-[#14181F] border border-slate-700 text-slate-300 hover:text-white cursor-pointer"
-                aria-label="Close install instructions"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-4 space-y-3">
-              {isIOS ? (
-                <div className="p-3 rounded-xl bg-[#14181F] border border-sky-500/40 space-y-2.5">
-                  <div className="flex items-center gap-2 text-xs font-black text-sky-300">
-                    <Smartphone className="w-4 h-4 shrink-0" />
-                    <span>Safari: Tap Share &rarr; Add to Home Screen</span>
-                  </div>
-                  <ol className="space-y-2 text-xs text-slate-200">
-                    <li className="flex items-start gap-2">
-                      <span className="w-5 h-5 rounded-md bg-sky-500/20 text-sky-300 font-black text-[11px] flex items-center justify-center shrink-0 mt-0.5">
-                        1
-                      </span>
-                      <span>
-                        Safari toolbar mein{' '}
-                        <strong className="text-white inline-flex items-center gap-1">
-                          Share <Share className="w-3.5 h-3.5 text-sky-400 inline" />
-                        </strong>{' '}
-                        button par tap karein.
-                      </span>
-                    </li>
-                    <li className="flex items-start gap-2">
-                      <span className="w-5 h-5 rounded-md bg-sky-500/20 text-sky-300 font-black text-[11px] flex items-center justify-center shrink-0 mt-0.5">
-                        2
-                      </span>
-                      <span>
-                        Neechay scroll kar ke{' '}
-                        <strong className="text-[#F5B738]">Add to Home Screen</strong> tap karein aur{' '}
-                        <strong className="text-white">Add</strong> dabayein.
-                      </span>
-                    </li>
-                  </ol>
-                </div>
-              ) : (
-                <div className="p-3 rounded-xl bg-[#14181F] border border-[#F5B738]/40 space-y-2.5">
-                  <div className="flex items-center gap-2 text-xs font-black text-[#F5B738]">
-                    <Monitor className="w-4 h-4 shrink-0" />
-                    <span>Chrome/Edge: Browser Menu &rarr; Install App</span>
-                  </div>
-                  <ol className="space-y-2 text-xs text-slate-200">
-                    <li className="flex items-start gap-2">
-                      <span className="w-5 h-5 rounded-md bg-[#F5B738]/20 text-[#F5B738] font-black text-[11px] flex items-center justify-center shrink-0 mt-0.5">
-                        1
-                      </span>
-                      <span>
-                        Browser ke top-right{' '}
-                        <strong className="text-white inline-flex items-center gap-0.5">
-                          Menu <MoreVertical className="w-3.5 h-3.5 text-[#F5B738] inline" />
-                        </strong>{' '}
-                        (ya address bar ke Install icon) ko open karein.
-                      </span>
-                    </li>
-                    <li className="flex items-start gap-2">
-                      <span className="w-5 h-5 rounded-md bg-[#F5B738]/20 text-[#F5B738] font-black text-[11px] flex items-center justify-center shrink-0 mt-0.5">
-                        2
-                      </span>
-                      <span>
-                        <strong className="text-[#F5B738]">Install App</strong> (ya{' '}
-                        <strong className="text-white">Add to Home screen</strong>) par click karein.
-                      </span>
-                    </li>
-                  </ol>
-                </div>
-              )}
-
-              <button
-                type="button"
-                onClick={() => setShowInstallGuideModal(false)}
-                className="boss-flat-btn w-full py-2.5 rounded-xl bg-[#F5B738] hover:bg-amber-400 text-black font-black text-xs cursor-pointer"
-              >
-                Got It
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 };
