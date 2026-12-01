@@ -5,72 +5,22 @@
     <script>
       (function () {
         try {
-          var HEAL_FLAG = 'boss_sw_cache_healed_v1';
-          var hasSW = typeof navigator !== 'undefined' && 'serviceWorker' in navigator;
-          var hasCaches = typeof window !== 'undefined' && 'caches' in window;
-          if (!hasSW && !hasCaches) return;
+          window.__deferredInstallPrompt = null;
+          window.__isAppInstalled =
+            (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+            window.navigator.standalone === true;
 
-          var cleanupTasks = [];
-          var foundStale = false;
+          window.addEventListener('beforeinstallprompt', function (e) {
+            e.preventDefault();
+            window.__deferredInstallPrompt = e;
+            window.dispatchEvent(new CustomEvent('boss-pwa-prompt-ready'));
+          });
 
-          if (hasSW && typeof navigator.serviceWorker.getRegistrations === 'function') {
-            cleanupTasks.push(
-              navigator.serviceWorker
-                .getRegistrations()
-                .then(function (regs) {
-                  if (regs && regs.length > 0) {
-                    foundStale = true;
-                    return Promise.all(
-                      regs.map(function (reg) {
-                        return reg.unregister().catch(function () {
-                          return false;
-                        });
-                      })
-                    );
-                  }
-                })
-                .catch(function () {})
-            );
-          }
-
-          if (hasCaches && typeof window.caches.keys === 'function') {
-            cleanupTasks.push(
-              window.caches
-                .keys()
-                .then(function (keys) {
-                  if (keys && keys.length > 0) {
-                    foundStale = true;
-                    return Promise.all(
-                      keys.map(function (k) {
-                        return window.caches.delete(k).catch(function () {
-                          return false;
-                        });
-                      })
-                    );
-                  }
-                })
-                .catch(function () {})
-            );
-          }
-
-          if (cleanupTasks.length > 0) {
-            Promise.all(cleanupTasks)
-              .then(function () {
-                if (foundStale) {
-                  try {
-                    if (!sessionStorage.getItem(HEAL_FLAG)) {
-                      sessionStorage.setItem(HEAL_FLAG, '1');
-                      window.location.reload();
-                    }
-                  } catch (e) {}
-                } else {
-                  try {
-                    sessionStorage.removeItem(HEAL_FLAG);
-                  } catch (e) {}
-                }
-              })
-              .catch(function () {});
-          }
+          window.addEventListener('appinstalled', function () {
+            window.__deferredInstallPrompt = null;
+            window.__isAppInstalled = true;
+            window.dispatchEvent(new CustomEvent('boss-pwa-installed'));
+          });
         } catch (e) {}
       })();
     </script>
@@ -85,7 +35,8 @@
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="apple-mobile-web-app-title" content="BOSS Aluminium" />
+    <meta name="apple-mobile-web-app-title" content="Boss Glass" />
+    <link rel="manifest" href="/manifest.json" />
     <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
     <link rel="icon" type="image/png" sizes="512x512" href="/pwa-512x512.png" />
     <link rel="shortcut icon" type="image/png" href="/pwa-192x192.png" />
