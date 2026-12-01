@@ -3143,8 +3143,8 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
               const planBadgeText = isVip
                 ? 'VIP'
                 : isPro
-                ? `PRO${daysLeft ? ` ${daysLeft}d` : ''}`
-                : `TRIAL${daysLeft ? ` ${daysLeft}d` : ''}`;
+                ? `PRO ${daysLeft}d`
+                : `TRIAL ${daysLeft}d`;
               return (
                 <>
                   <button

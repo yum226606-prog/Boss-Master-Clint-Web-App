@@ -107,6 +107,7 @@ import {
   loadCachedMasterEngineConfig,
   markUserOfflineInSupabase,
   normalizeExpiryEpochMs,
+  parseTimestampMs,
   performCleanSupabaseAndStorageSignOut,
   releaseDeviceLockOnExplicitLogout,
   requestAndSaveGpsLocation,
@@ -1100,6 +1101,7 @@ export default function App() {
   const lastTelemetrySyncAtRef = useRef<number>(0);
   const inFlightManualSyncsCountRef = useRef<number>(0);
   const loginGracePeriodUntilRef = useRef<number>(0);
+  const currentDbUserIdRef = useRef<string>('');
 
   const syncFromSupabase = async (options?: {
     forceRates?: boolean;
@@ -1711,6 +1713,10 @@ export default function App() {
         serverNowMs,
       });
 
+      if (evaluated.matchedUser?.id) {
+        currentDbUserIdRef.current = String(evaluated.matchedUser.id);
+      }
+
       // Also compute per-user locked_tabs from users / subscriptions / userAccessControl (without Owner VIP bypass)
       const userLevelLockedTabs = normalizeLockedTabsMap(
         evaluated.matchedSub?.locked_tabs,
@@ -1768,7 +1774,6 @@ export default function App() {
             ...(canRebindSecondaryDev
               ? {
                   force_logout_at: null,
-                  forced_logout_at: null,
                   force_password_reset: false,
                   ...(String(evaluated.matchedUser.device_id || '').startsWith('RESET_')
                     ? { device_id: targetDevId, user_id: targetDevId }
@@ -1790,8 +1795,7 @@ export default function App() {
           evaluated.matchedSub &&
           (!String(evaluated.matchedSub.device_id || '').trim() ||
             String(evaluated.matchedSub.device_id || '').startsWith('RESET_') ||
-            evaluated.matchedSub.force_logout_at ||
-            evaluated.matchedSub.forced_logout_at)
+            evaluated.matchedSub.force_logout_at)
         ) {
           callSupabaseProxy({
             table: 'subscriptions',
@@ -1800,7 +1804,6 @@ export default function App() {
             payload: {
               device_id: targetDevId,
               force_logout_at: null,
-              forced_logout_at: null,
             },
             timeoutMs: 6000,
           }).catch(() => null);
@@ -1850,6 +1853,7 @@ export default function App() {
 
       if (evaluated.forceResetLogout && !isOwnerAccount && !isRecentLogin) {
         syncedUserIdRef.current = '';
+        currentDbUserIdRef.current = '';
         loginGracePeriodUntilRef.current = 0;
         clearStaleLocalSessionCache({ clearBiometric: true });
         clearLastActiveAtMs();
@@ -1900,9 +1904,7 @@ export default function App() {
           ''
       );
       const cloudPwHash = String(evaluated.matchedUser?.password_hash || '').trim();
-      const cloudPlainPw = String(
-        evaluated.matchedUser?.plain_password || evaluated.matchedUser?.password || ''
-      ).trim();
+      const cloudPw = String(evaluated.matchedUser?.password || '').trim();
       const nextHasPassword = Boolean(
         hasUserPasswordSet(evaluated.matchedUser) || hasUserPasswordSet(activeSession)
       );
@@ -1917,7 +1919,7 @@ export default function App() {
           activeSession.trialExpiresAt !== nextExpiresAt ||
           Boolean(activeSession.hasPassword) !== nextHasPassword ||
           (cloudPwHash && activeSession.password_hash !== cloudPwHash) ||
-          (cloudPlainPw && activeSession.plain_password !== cloudPlainPw) ||
+          (cloudPw && activeSession.password !== cloudPw) ||
           (nextUserId && activeSession.userId !== nextUserId))
       ) {
         const syncedSess: ClientAuthSession = {
@@ -1931,7 +1933,7 @@ export default function App() {
           trialExpiresAt: nextExpiresAt,
           hasPassword: nextHasPassword,
           ...(cloudPwHash ? { password_hash: cloudPwHash } : {}),
-          ...(cloudPlainPw ? { password: cloudPlainPw, plain_password: cloudPlainPw } : {}),
+          ...(cloudPw ? { password: cloudPw } : {}),
         };
         saveAuthSession(syncedSess);
         setAuthSession(syncedSess);
@@ -1972,7 +1974,7 @@ export default function App() {
       await loadSupportRequests(globalCfg, activeSession);
       markInitialSyncCompletedForDevice(activeSession?.deviceId || clientDeviceId);
 
-      // Keep Public IP (ip_address / last_ip) & Hardware Fingerprint (mac_address) synced across users & subscriptions (throttled)
+      // Keep Public IP (ip_address) & Hardware Fingerprint (mac_address) synced across users & subscriptions (throttled)
       const nowMs = Date.now();
       const telemetryThrottled = nowMs - lastTelemetrySyncAtRef.current < 60_000;
       if (
@@ -1985,14 +1987,10 @@ export default function App() {
         navigator.onLine !== false
       ) {
         const needsTelemetrySync = Boolean(
-          (clientIpAddress &&
-            (evaluated.matchedUser?.ip_address !== clientIpAddress ||
-              evaluated.matchedUser?.last_ip !== clientIpAddress ||
-              evaluated.matchedSub?.ip_address !== clientIpAddress ||
-              evaluated.matchedSub?.last_ip !== clientIpAddress)) ||
-          (clientMacAddress &&
-            (evaluated.matchedUser?.mac_address !== clientMacAddress ||
-              evaluated.matchedSub?.mac_address !== clientMacAddress))
+          (clientIpAddress && evaluated.matchedUser?.ip_address !== clientIpAddress) ||
+            (clientMacAddress &&
+              (evaluated.matchedUser?.mac_address !== clientMacAddress ||
+                evaluated.matchedSub?.mac_address !== clientMacAddress))
         );
 
         if (needsTelemetrySync) {
@@ -2040,6 +2038,7 @@ export default function App() {
 
   const triggerSessionConflictLogout = async () => {
     syncedUserIdRef.current = '';
+    currentDbUserIdRef.current = '';
     loginGracePeriodUntilRef.current = 0;
     clearStaleLocalSessionCache({ clearBiometric: false });
     clearLastActiveAtMs();
@@ -2064,6 +2063,7 @@ export default function App() {
 
   const triggerAccountRemovedLogout = async (noticeMessage: string) => {
     syncedUserIdRef.current = '';
+    currentDbUserIdRef.current = '';
     loginGracePeriodUntilRef.current = 0;
     clearStaleLocalSessionCache({ clearBiometric: true });
     clearLastActiveAtMs();
@@ -2134,7 +2134,7 @@ export default function App() {
         phone: activeSess.phone,
         cnic: activeSess.cnic,
         select:
-          'id,device_id,email,phone,cnic,active_session_token,is_deleted,is_self_deleted,is_blocked,account_status,status,force_logout_at,forced_logout_at',
+          'id,device_id,email,phone,cnic,active_session_token,is_deleted,is_self_deleted,is_blocked,block_reason,status,force_logout_at,activated_until,is_activated',
         limit: 5,
       });
       if (!scopedTokenQuery) return true;
@@ -2154,16 +2154,44 @@ export default function App() {
         cnic: activeSess.cnic,
         masterCfg: masterCfgCached,
       });
+
+      const returnedRows = Array.isArray(usersRes.data) ? usersRes.data : [];
+      if (
+        returnedRows.length === 0 &&
+        !isOwner &&
+        !isRecentLogin &&
+        activeSess.verified &&
+        hasInitialSyncCompletedForDevice(activeSess.deviceId || clientDeviceId)
+      ) {
+        const confirmQuery = currentDbUserIdRef.current
+          ? `select=id&id=eq.${encodeURIComponent(currentDbUserIdRef.current)}&limit=1`
+          : scopedTokenQuery;
+        const confirmRes = await callSupabaseProxy({
+          table: 'users',
+          method: 'GET',
+          query: confirmQuery,
+          timeoutMs: 5000,
+        });
+        if (confirmRes.ok && Array.isArray(confirmRes.data) && confirmRes.data.length === 0) {
+          await handleAccountDeletedLogout();
+          return false;
+        }
+      }
+
       const evalRes = evaluateClientAccessState({
         session: activeSess,
         clientDeviceId: activeSess.deviceId || clientDeviceId,
-        usersList: Array.isArray(usersRes.data) ? usersRes.data : [],
+        usersList: returnedRows,
         subsList: [],
         masterCfg: masterCfgCached,
       });
 
+      if (evalRes.matchedUser?.id) {
+        currentDbUserIdRef.current = String(evalRes.matchedUser.id);
+      }
+
       // Admin-Deleted Auto-Logout sirf tab trigger ho jab Supabase se explicit is_deleted === true ya is_blocked === true return ho
-      // (agar cloudUser temporarily null / empty array aaye ya network slow ho to user ko kabhi logout mat karo!)
+      // (ya hard-delete confirmation check 0 rows return kare)
       if (
         !isOwner &&
         !isRecentLogin &&
@@ -2184,6 +2212,7 @@ export default function App() {
 
       if (evalRes.forceResetLogout && !isOwner && !isRecentLogin) {
         syncedUserIdRef.current = '';
+        currentDbUserIdRef.current = '';
         loginGracePeriodUntilRef.current = 0;
         clearStaleLocalSessionCache({ clearBiometric: true });
         clearLastActiveAtMs();
@@ -2240,7 +2269,6 @@ export default function App() {
               ...(canRebindSecondaryDev
                 ? {
                     force_logout_at: null,
-                    forced_logout_at: null,
                     ...(String(evalRes.matchedUser.device_id || '').startsWith('RESET_')
                       ? { device_id: targetDevId, user_id: targetDevId }
                       : {}),
@@ -2286,17 +2314,11 @@ export default function App() {
 
       const processRawMsg = (m: any) => {
         if (!m || typeof m !== 'object') return;
-        const msgId = String(m.id || m.message_id || '');
+        const msgId = String(m.id || '');
         if (!msgId || clearedIds.has(msgId)) return;
         if (m.deleted_by_client === true) return;
 
-        const targetDev = String(
-          m.target_device_id ||
-            m.recipient_device_id ||
-            m.device_id ||
-            m.user_id ||
-            ''
-        ).trim();
+        const targetDev = String(m.device_id || m.user_id || '').trim();
         const targetDevUp = targetDev.toUpperCase();
         const mEmail = String(m.user_email || m.email || m.target_email || '').trim().toLowerCase();
         const mPhoneDigits = normalizePhoneDigits(
@@ -2574,16 +2596,10 @@ export default function App() {
 
     const cnicFields = {
       ...(profilePatch.cnicFrontUrl !== undefined
-        ? {
-            cnic_front: profilePatch.cnicFrontUrl,
-            cnic_front_url: profilePatch.cnicFrontUrl,
-          }
+        ? { cnic_front_url: profilePatch.cnicFrontUrl }
         : {}),
       ...(profilePatch.cnicBackUrl !== undefined
-        ? {
-            cnic_back: profilePatch.cnicBackUrl,
-            cnic_back_url: profilePatch.cnicBackUrl,
-          }
+        ? { cnic_back_url: profilePatch.cnicBackUrl }
         : {}),
     };
 
@@ -2595,22 +2611,17 @@ export default function App() {
       shopPhotoUrl: updatedSession.shopPhotoUrl,
       isOnline: true,
       extraFields: {
-        ...(profilePatch.companyNtn !== undefined ? { ntn: profilePatch.companyNtn } : {}),
-        ...(profilePatch.tagline !== undefined ? { tagline: profilePatch.tagline } : {}),
-        ...(profilePatch.companyPhone !== undefined ? { company_phone: profilePatch.companyPhone } : {}),
         ...cnicFields,
       },
     });
 
     const cleanDev = String(updatedSession.deviceId || '').trim();
-    if (cleanDev && !cleanDev.startsWith('RESET_')) {
+    if (cleanDev && !cleanDev.startsWith('RESET_') && Object.keys(cnicFields).length > 0) {
       await callSupabaseProxy({
         table: 'subscriptions',
         method: 'PATCH',
         query: `device_id=eq.${encodeURIComponent(cleanDev)}`,
         payload: {
-          company_name: updatedSession.companyName || companyName,
-          shop_address: updatedSession.shopAddress || companyAddress,
           ...cnicFields,
           updated_at: new Date().toISOString(),
         },
@@ -2701,6 +2712,7 @@ export default function App() {
   const handleLogout = async () => {
     const prevSession = authSession;
     syncedUserIdRef.current = '';
+    currentDbUserIdRef.current = '';
     loginGracePeriodUntilRef.current = 0;
     await releaseDeviceLockOnExplicitLogout({
       deviceId: prevSession?.deviceId || clientDeviceId,
@@ -2730,6 +2742,7 @@ export default function App() {
 
   const handleAccountDeletedLogout = async () => {
     syncedUserIdRef.current = '';
+    currentDbUserIdRef.current = '';
     clearLastActiveAtMs();
     clearInitialSyncCompletedFlag();
     try {
@@ -3326,7 +3339,6 @@ export default function App() {
         'last_cloud_sync',
         'is_online',
         'ip_address',
-        'last_ip',
         'mac_address',
         'device_model',
         'latitude',
@@ -3348,19 +3360,31 @@ export default function App() {
       const candidates = [payload?.new, payload?.old].filter(
         (r) => r && typeof r === 'object'
       );
-      if (candidates.length === 0) return true;
+      if (candidates.length === 0) return false;
+      const knownDbUserId = currentDbUserIdRef.current;
       return candidates.some((r: any) => {
+        const rid = String(r.id || '').trim();
+        if (knownDbUserId && rid && rid === knownDbUserId) return true;
+        if (myUserId && rid && rid === myUserId) return true;
         const em = String(r.email || '').trim().toLowerCase();
         if (myEmail && em && em === myEmail) return true;
         const ph = normalizePhoneDigits(String(r.phone || ''));
         if (myPhoneDigits.length >= 10 && ph && ph === myPhoneDigits) return true;
-        const dev = String(r.device_id || r.deviceId || '').trim();
+        const dev = String(r.device_id || '').trim();
         if (myDevId && dev && dev === myDevId) return true;
-        const rid = String(r.id || '').trim();
-        if (myUserId && rid && rid === myUserId) return true;
+        const uidCol = String(r.user_id || '').trim();
+        if (myUserId && uidCol && uidCol === myUserId) return true;
+        if (myDevId && uidCol && uidCol === myDevId) return true;
         return false;
       });
     };
+
+    const isOwnerRealtimeSelf = isOwnerIdentity({
+      email: myEmail,
+      phone: authSession.phone,
+      cnic: authSession.cnic,
+      masterCfg: loadCachedMasterEngineConfig(),
+    });
 
     let channel: ReturnType<typeof supabase.channel> | null = null;
     try {
@@ -3373,19 +3397,28 @@ export default function App() {
             if (matchesCurrentUserPayload(payload)) {
               const eventType = String(payload?.eventType || '').toUpperCase();
               const newRow: any = payload?.new || {};
+              const forceLogoutMs = parseTimestampMs(newRow?.force_logout_at);
+              const isForceLogout =
+                forceLogoutMs > 0 && forceLogoutMs > (authSession?.loggedInAt || 0);
+
               if (
-                eventType === 'DELETE' ||
-                newRow?.is_deleted === true ||
-                String(newRow?.is_deleted || '').toLowerCase() === 'true' ||
-                String(newRow?.account_status || '').toUpperCase() === 'DELETED' ||
-                newRow?.is_blocked === true ||
-                String(newRow?.is_blocked || '').toLowerCase() === 'true'
+                !isOwnerRealtimeSelf &&
+                (eventType === 'DELETE' ||
+                  newRow?.is_deleted === true ||
+                  String(newRow?.is_deleted || '').toLowerCase() === 'true' ||
+                  newRow?.is_self_deleted === true ||
+                  String(newRow?.is_self_deleted || '').toLowerCase() === 'true' ||
+                  String(newRow?.status || '').toUpperCase() === 'DELETED' ||
+                  String(newRow?.status || '').toUpperCase() === 'SELF_DELETED' ||
+                  newRow?.is_blocked === true ||
+                  String(newRow?.is_blocked || '').toLowerCase() === 'true' ||
+                  isForceLogout)
               ) {
                 handleAccountDeletedLogout();
                 return;
               }
               if (hasMeaningfulUserChange(payload)) {
-                triggerDebouncedSync(600);
+                triggerDebouncedSync(100);
               }
             }
           }
@@ -3394,8 +3427,31 @@ export default function App() {
           'postgres_changes',
           { event: '*', schema: 'public', table: 'subscriptions' },
           (payload) => {
-            if (matchesCurrentUserPayload(payload) && hasMeaningfulUserChange(payload)) {
-              triggerDebouncedSync(600);
+            if (matchesCurrentUserPayload(payload)) {
+              const eventType = String(payload?.eventType || '').toUpperCase();
+              const newRow: any = payload?.new || {};
+              const forceLogoutMs = parseTimestampMs(newRow?.force_logout_at);
+              const isForceLogout =
+                forceLogoutMs > 0 && forceLogoutMs > (authSession?.loggedInAt || 0);
+
+              if (
+                !isOwnerRealtimeSelf &&
+                (eventType === 'DELETE' ||
+                  newRow?.is_deleted === true ||
+                  String(newRow?.is_deleted || '').toLowerCase() === 'true' ||
+                  newRow?.is_self_deleted === true ||
+                  String(newRow?.is_self_deleted || '').toLowerCase() === 'true' ||
+                  newRow?.is_blocked === true ||
+                  String(newRow?.is_blocked || '').toLowerCase() === 'true' ||
+                  isForceLogout)
+              ) {
+                verifySingleDeviceSessionOnline();
+                triggerDebouncedSync(50);
+                return;
+              }
+              if (hasMeaningfulUserChange(payload)) {
+                triggerDebouncedSync(150);
+              }
             }
           }
         )
@@ -3403,7 +3459,7 @@ export default function App() {
           'postgres_changes',
           { event: '*', schema: 'public', table: 'app_configs' },
           () => {
-            triggerDebouncedSync(1000);
+            triggerDebouncedSync(400);
           }
         )
         .subscribe();
@@ -3413,14 +3469,9 @@ export default function App() {
 
     const handleVisibleOrFocus = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      const now = Date.now();
-      if (
-        now - lastAutoSyncMs < 45_000 ||
-        now - lastCloudSyncStartedAtRef.current < 45_000
-      ) {
-        return;
-      }
-      triggerDebouncedSync(500);
+      // Immediate <1s check on resume/focus for Admin delete, block, or session update
+      verifySingleDeviceSessionOnline();
+      triggerDebouncedSync(100);
     };
 
     window.addEventListener('focus', handleVisibleOrFocus);

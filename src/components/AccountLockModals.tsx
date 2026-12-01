@@ -25,6 +25,7 @@ import {
 } from '../types/bossModels';
 import {
   ClientAuthSession,
+  resolvePackageOrderSpecs,
   sanitizeImageUrl,
   upsertClientSubscriptionOrder,
 } from '../utils/adminApiConfig';
@@ -330,26 +331,29 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
       return;
     }
     const pkg = selectedPkg || visiblePackages[0];
-    const pkgAmount = Number(pkg?.priceRs ?? pkg?.price ?? amountInput ?? 3000);
-    const pkgDurationMonths = Number(pkg?.durationMonths ?? 1);
-    const pkgDurationDays =
-      pkgDurationMonths >= 12 ? 365 : pkgDurationMonths >= 6 ? 180 : pkgDurationMonths >= 3 ? 90 : 30;
+    const pkgSpecs = resolvePackageOrderSpecs(pkg, amountInput);
+    const bankObj = bankAccounts.find((b) => b.bankName === selectedBank) || bankAccounts[0];
 
     setIsSubmitting(true);
     setOrderNotice(null);
     try {
       const sbSubRes = await upsertClientSubscriptionOrder({
         deviceId: clientDeviceId,
+        userId: authSession.userId || clientDeviceId,
         userName: authSession.name || 'Client',
         phone: authSession.phone || '',
         email: authSession.email || '',
         cnic: authSession.cnic || '',
-        packageName: pkg?.name || 'Monthly Pro Plan',
-        subscriptionTier: pkg?.planCode || 'MONTHLY',
-        amount: pkgAmount,
-        amountRs: pkgAmount,
-        durationDays: pkgDurationDays,
+        packageId: pkgSpecs.packageId,
+        packageName: pkgSpecs.packageName,
+        subscriptionTier: pkgSpecs.subscriptionTier,
+        amount: pkgSpecs.amount,
+        durationDays: pkgSpecs.durationDays,
         paymentMethod: selectedBank,
+        bankAccountId: bankObj?.id,
+        bankName: bankObj?.bankName || selectedBank,
+        accountTitle: bankObj?.accountTitle,
+        accountNumber: bankObj?.accountNumber,
         lastPaymentTid: cleanTid,
         receiptUrl,
         receiptBase64,
@@ -363,9 +367,9 @@ export const SubscriptionExpiredLockModal: React.FC<SubscriptionExpiredLockModal
       const submittedOrder = {
         tid: cleanTid,
         status: 'PENDING',
-        amount: pkgAmount,
+        amount: pkgSpecs.amount,
         bankName: selectedBank,
-        packageName: pkg?.name || 'Plan',
+        packageName: pkgSpecs.packageName,
         receiptUrl,
       };
       setActiveOrder(submittedOrder);

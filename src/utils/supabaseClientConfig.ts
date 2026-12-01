@@ -1,4 +1,5 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { sanitizePayloadForTable, sanitizeSelectQuery } from './databaseSchemaConfig';
 
 const getEnvSafe = (key: string, fallback: string): string => {
   try {
@@ -399,7 +400,8 @@ export async function callSupabaseProxy(params: {
     DEFAULT_PUBLISHABLE_KEY;
 
   const method = params.method || 'GET';
-  const queryStr = params.query ? `?${params.query}` : '';
+  const cleanQuery = sanitizeSelectQuery(params.table, params.query);
+  const queryStr = cleanQuery ? `?${cleanQuery}` : '';
   const targetUrl = `${urlBase}/rest/v1/${params.table}${queryStr}`;
 
   const headers: Record<string, string> = {
@@ -467,8 +469,11 @@ export async function callSupabaseProxy(params: {
   };
 
   try {
-    const activePayload = params.payload
-      ? cloneAndStripPayload(params.table, params.payload)
+    const sanitizedPayload = params.payload
+      ? sanitizePayloadForTable(params.table, params.payload)
+      : undefined;
+    const activePayload = sanitizedPayload
+      ? cloneAndStripPayload(params.table, sanitizedPayload)
       : undefined;
     let resp: Response | null = null;
     let lastNetworkErr: any = null;

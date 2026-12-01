@@ -585,16 +585,8 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
     const latestForceLogoutTs = Math.max(
       parseTimestampMs(matchedUser?.force_logout_at),
-      parseTimestampMs(matchedUser?.forced_logout_at),
-      parseTimestampMs(matchedUser?.forcedLogoutAt),
-      parseTimestampMs(matchedUser?.forceLogoutAt),
       parseTimestampMs(matchedSub?.force_logout_at),
-      parseTimestampMs(matchedSub?.forced_logout_at),
-      parseTimestampMs(matchedSub?.forcedLogoutAt),
-      parseTimestampMs(matchedSub?.forceLogoutAt),
       parseTimestampMs(matchedUac?.force_logout_at),
-      parseTimestampMs(matchedUac?.forced_logout_at),
-      parseTimestampMs(matchedUac?.forcedLogoutAt),
       parseTimestampMs(matchedUac?.forceLogoutAt)
     );
     const safeLoginNow = Math.max(
@@ -652,7 +644,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
           is_lifetime: true,
           is_blocked: false,
           block_reason: '',
-          account_status: 'ACTIVE',
           status: 'ACTIVE',
           subscription_tier: 'LIFETIME_VIP',
           package_name: 'Lifetime Free VIP Package',
@@ -672,19 +663,18 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
     // Mark trial_used = true, refresh telemetry, bind current device_id if reset/empty, & save active_session_token
     const networkTelemetry = {
-      ...(publicIp ? { ip_address: publicIp, last_ip: publicIp } : {}),
+      ...(publicIp ? { ip_address: publicIp } : {}),
       mac_address: macAddress,
     };
 
     const telemetryPatch: Record<string, any> = {
       trial_used: true,
-      is_registered: true,
       is_online: true,
       active_session_token: sessionToken,
       force_logout_at: null,
-      forced_logout_at: null,
       force_password_reset: false,
       last_seen: nowIso,
+      last_login_at: nowIso,
       last_cloud_sync: safeLoginNow,
       ...networkTelemetry,
       device_model: deviceModel,
@@ -698,8 +688,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
     const subPatch: Record<string, any> = {
       trial_used: true,
       force_logout_at: null,
-      forced_logout_at: null,
-      ...networkTelemetry,
+      mac_address: macAddress,
       ...ownerVipFields,
       updated_at: nowIso,
       last_updated: safeLoginNow,
@@ -735,14 +724,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
     const trialStart =
       [
-        matchedSub?.trial_start_ms,
-        matchedSub?.trial_start_time,
-        matchedUser?.trial_start,
-        matchedUser?.trial_start_time,
-        matchedUser?.registered_at_epoch_ms,
         matchedUser?.created_at,
         matchedSub?.created_at,
-        matchedUac?.trial_start_time,
+        matchedUac?.trialStartTime,
       ]
         .map(parseTimestampMs)
         .find((t) => t > 0) || now;
@@ -752,23 +736,12 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       : Math.max(
           0,
           ...[
-            matchedSub?.activated_until_ms,
             matchedSub?.activated_until,
-            matchedSub?.subscription_expiry,
-            matchedSub?.expiry_date,
-            matchedSub?.expires_at,
             matchedSub?.trial_expires_at,
-            matchedUser?.activated_until_ms,
             matchedUser?.activated_until,
-            matchedUser?.subscription_expiry,
-            matchedUser?.expiry_date,
-            matchedUser?.expires_at,
-            matchedUser?.trial_end,
-            matchedUac?.subscription_expiry,
-            matchedUac?.expiry_date,
-            matchedUac?.subscriptionExpiresAt,
-            matchedUac?.activatedUntil,
+            matchedUser?.trial_expires_at,
             matchedUac?.activated_until,
+            matchedUac?.activatedUntil,
           ].map(parseTimestampMs)
         );
 
@@ -797,16 +770,12 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       shopPhotoUrl: sanitizeImageUrl(matchedUser?.shop_photo_url),
       cnicFrontUrl: sanitizeImageUrl(
         matchedUser?.cnic_front_url ||
-          matchedUser?.cnic_front ||
           matchedSub?.cnic_front_url ||
-          matchedSub?.cnic_front ||
           ''
       ),
       cnicBackUrl: sanitizeImageUrl(
         matchedUser?.cnic_back_url ||
-          matchedUser?.cnic_back ||
           matchedSub?.cnic_back_url ||
-          matchedSub?.cnic_back ||
           ''
       ),
       loggedInAt: safeLoginNow,
@@ -816,7 +785,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         : preEval.isExpired && preEval.expiresAt
         ? preEval.expiresAt
         : cloudExpiry > 0
-        ? Math.max(cloudExpiry, trialStart + getTrialDurationMs(masterCfg))
+        ? cloudExpiry
         : trialStart + getTrialDurationMs(masterCfg),
       activeSessionToken: sessionToken,
       userRole: resolvedRole,
@@ -828,14 +797,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             password_hash: String(matchedUser?.password_hash || '').trim(),
           }
         : {}),
-      ...(String(matchedUser?.plain_password || matchedUser?.password || '').trim()
+      ...(String(matchedUser?.password || '').trim()
         ? {
-            password: String(
-              matchedUser?.plain_password || matchedUser?.password || ''
-            ).trim(),
-            plain_password: String(
-              matchedUser?.plain_password || matchedUser?.password || ''
-            ).trim(),
+            password: String(matchedUser?.password || '').trim(),
           }
         : {}),
       ...(isOwner
@@ -957,16 +921,12 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         );
         const existingFront = String(
           fullMatchedUser?.cnic_front_url ||
-            fullMatchedUser?.cnic_front ||
             fullMatchedSub?.cnic_front_url ||
-            fullMatchedSub?.cnic_front ||
             ''
         ).trim();
         const existingBack = String(
           fullMatchedUser?.cnic_back_url ||
-            fullMatchedUser?.cnic_back ||
             fullMatchedSub?.cnic_back_url ||
-            fullMatchedSub?.cnic_back ||
             ''
         ).trim();
 
@@ -977,7 +937,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             (r: any) =>
               r?.is_self_deleted === true ||
               String(r?.is_self_deleted || '').toLowerCase() === 'true' ||
-              String(r?.account_status || r?.status || '').trim().toUpperCase() === 'SELF_DELETED'
+              String(r?.status || '').trim().toUpperCase() === 'SELF_DELETED'
           );
         const isMatchedAdminDeleted =
           !isOwner &&
@@ -985,7 +945,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             (r: any) =>
               r?.is_deleted === true ||
               String(r?.is_deleted || '').toLowerCase() === 'true' ||
-              ['DELETED', 'REMOVED'].includes(String(r?.account_status || r?.status || '').trim().toUpperCase())
+              ['DELETED', 'REMOVED'].includes(String(r?.status || '').trim().toUpperCase())
           );
 
         if (isMatchedAdminDeleted) {
@@ -1029,7 +989,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             !isValidImageSrc(existingBack))
         ) {
           const existingBlocked =
-            String(fullMatchedUser?.account_status || fullMatchedUser?.status || '')
+            String(fullMatchedUser?.status || '')
               .trim()
               .toUpperCase() === 'BLOCKED' || Boolean(fullMatchedUser?.is_blocked);
           if (existingBlocked) {
@@ -1101,16 +1061,11 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             is_self_deleted: false,
             is_deleted: false,
             trial_used: true,
-            account_status: 'EXPIRED',
             status: 'EXPIRED',
             is_activated: false,
             is_lifetime: false,
-            trial_start: carry.trialStartIso,
-            trial_start_time: carry.trialStartTime,
-            trial_end: carry.trialEndIso,
+            trial_expires_at: carry.trialExpiresAt,
             activated_until: carry.trialExpiresAt,
-            activated_until_ms: carry.trialExpiresAt,
-            subscription_expiry: carry.trialExpiresAt,
           };
           const uF = buildRowPatchFilter(fullMatchedUser, `email=ilike.${encodeURIComponent(gEmail)}`);
           const sF = buildRowPatchFilter(fullMatchedSub, `email=ilike.${encodeURIComponent(gEmail)}`);
@@ -1239,29 +1194,63 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         cnic: '',
         shop_address: resolvedGpsAddress,
         ip_address: publicIp || '',
-        last_ip: publicIp || '',
         mac_address: macAddress,
         device_model: deviceModel,
         fingerprint_enabled: true,
         active_session_token: sessionToken,
+        auth_provider: 'google',
+        google_id: String(supaUser?.id || ''),
         is_online: true,
         last_seen: nowIso,
-        is_registered: true,
+        last_login_at: nowIso,
         trial_used: true,
-        account_status: 'ACTIVE',
         status: 'ACTIVE',
+        role: 'OWNER',
+        is_owner: true,
+        is_admin: false,
+        is_sub_admin: false,
         is_activated: true,
         is_lifetime: true,
         is_blocked: false,
         block_reason: '',
         subscription_tier: 'LIFETIME_VIP',
         package_name: 'Lifetime Free VIP Package',
-        trial_start: nowIso,
-        trial_start_time: now,
+        trial_expires_at: expiry,
         activated_until: expiry,
-        activated_until_ms: expiry,
-        subscription_expiry: expiry,
         last_cloud_sync: now,
+        created_at: nowIso,
+        ...(gps
+          ? {
+              latitude: gps.latitude,
+              longitude: gps.longitude,
+              location_url: gps.locationUrl,
+            }
+          : {}),
+      };
+
+      const newSubPayload = {
+        device_id: activeDeviceId,
+        user_id: activeDeviceId,
+        user_name: gName,
+        email: gEmail,
+        phone: '',
+        cnic: '',
+        mac_address: macAddress,
+        trial_used: true,
+        status: 'ACTIVE',
+        role: 'OWNER',
+        is_owner: true,
+        is_admin: false,
+        is_sub_admin: false,
+        is_activated: true,
+        is_lifetime: true,
+        is_blocked: false,
+        subscription_tier: 'LIFETIME_VIP',
+        package_name: 'Lifetime Free VIP Package',
+        trial_expires_at: expiry,
+        activated_until: expiry,
+        last_updated: now,
+        updated_at: nowIso,
         created_at: nowIso,
         ...(gps
           ? {
@@ -1272,28 +1261,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
               ...(gps.address ? { gps_address: gps.address } : {}),
             }
           : {}),
-      };
-
-      const newSubPayload = {
-        device_id: activeDeviceId,
-        user_name: gName,
-        email: gEmail,
-        phone: '',
-        cnic: '',
-        ...(publicIp ? { ip_address: publicIp, last_ip: publicIp } : {}),
-        mac_address: macAddress,
-        trial_used: true,
-        status: 'ACTIVE',
-        is_activated: true,
-        is_lifetime: true,
-        is_blocked: false,
-        subscription_tier: 'LIFETIME_VIP',
-        package_name: 'Lifetime Free VIP Package',
-        activated_until: expiry,
-        activated_until_ms: expiry,
-        last_updated: now,
-        updated_at: nowIso,
-        created_at: nowIso,
       };
 
       // Strict Database Insert (users MUST succeed — zero silent offline fallback)
@@ -1548,8 +1515,11 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         setManualLoggedOut(false);
         const resolvedStepIp = publicIp || googleProfileStep.publicIp || '';
         const resolvedStepMac = googleProfileStep.macAddress || getOrCreateDeviceMacFingerprint();
-        const stepNetTelemetry = {
-          ...(resolvedStepIp ? { ip_address: resolvedStepIp, last_ip: resolvedStepIp } : {}),
+        const stepNetTelemetryUsers = {
+          ...(resolvedStepIp ? { ip_address: resolvedStepIp } : {}),
+          mac_address: resolvedStepMac,
+        };
+        const stepNetTelemetrySubs = {
           mac_address: resolvedStepMac,
         };
         const carryFields = expiredCarry
@@ -1557,16 +1527,11 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
               is_self_deleted: false,
               is_deleted: false,
               trial_used: true,
-              account_status: 'EXPIRED',
               status: 'EXPIRED',
               is_activated: false,
               is_lifetime: false,
-              trial_start: expiredCarry.trialStartIso,
-              trial_start_time: expiredCarry.trialStartTime,
-              trial_end: expiredCarry.trialEndIso,
+              trial_expires_at: expiredCarry.trialExpiresAt,
               activated_until: expiredCarry.trialExpiresAt,
-              activated_until_ms: expiredCarry.trialExpiresAt,
-              subscription_expiry: expiredCarry.trialExpiresAt,
             }
           : {};
 
@@ -1584,16 +1549,13 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
                   phone: cleanPhone,
                   cnic: cleanCnic,
                   shop_address: resolvedAddress,
-                  cnic_front: gpCnicFront,
-                  cnic_back: gpCnicBack,
                   cnic_front_url: gpCnicFront,
                   cnic_back_url: gpCnicBack,
                   otp_verified: true,
-                  email_verified: true,
+                  auth_provider: 'google',
                   force_logout_at: null,
-                  forced_logout_at: null,
                   force_password_reset: false,
-                  ...stepNetTelemetry,
+                  ...stepNetTelemetryUsers,
                   ...carryFields,
                   device_model: googleProfileStep.deviceModel,
                   fingerprint_enabled: true,
@@ -1602,8 +1564,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
                         latitude: gps.latitude,
                         longitude: gps.longitude,
                         location_url: gps.locationUrl,
-                        ...(gps.city ? { gps_city: gps.city } : {}),
-                        ...(gps.address ? { gps_address: gps.address } : {}),
                       }
                     : {}),
                   last_cloud_sync: now,
@@ -1625,18 +1585,19 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
                   email: gEmail,
                   cnic: cleanCnic,
                   shop_address: resolvedAddress,
-                  cnic_front: gpCnicFront,
-                  cnic_back: gpCnicBack,
                   cnic_front_url: gpCnicFront,
                   cnic_back_url: gpCnicBack,
                   otp_verified: true,
-                  email_verified: true,
-                  ...stepNetTelemetry,
+                  auth_provider: 'google',
+                  role: 'CLIENT',
+                  is_owner: false,
+                  is_admin: false,
+                  is_sub_admin: false,
+                  ...stepNetTelemetryUsers,
                   ...carryFields,
                   device_model: googleProfileStep.deviceModel,
                   fingerprint_enabled: true,
                   trial_used: true,
-                  is_registered: true,
                   created_at: nowIso,
                 },
                 timeoutMs: 12000,
@@ -1651,12 +1612,19 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
                   user_name: cleanName,
                   phone: cleanPhone,
                   cnic: cleanCnic,
-                  cnic_front: gpCnicFront,
-                  cnic_back: gpCnicBack,
                   cnic_front_url: gpCnicFront,
                   cnic_back_url: gpCnicBack,
-                  ...stepNetTelemetry,
+                  ...stepNetTelemetrySubs,
                   ...carryFields,
+                  ...(gps
+                    ? {
+                        latitude: gps.latitude,
+                        longitude: gps.longitude,
+                        location_url: gps.locationUrl,
+                        ...(gps.city ? { gps_city: gps.city } : {}),
+                        ...(gps.address ? { gps_address: gps.address } : {}),
+                      }
+                    : {}),
                   updated_at: nowIso,
                   last_updated: now,
                 },
@@ -1682,8 +1650,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
           email: gEmail,
           cnic: cleanCnic,
           shop_address: resolvedAddress,
-          cnic_front: gpCnicFront,
-          cnic_back: gpCnicBack,
           cnic_front_url: gpCnicFront,
           cnic_back_url: gpCnicBack,
           ...carryFields,
@@ -1756,41 +1722,78 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         email: gEmail,
         cnic: cleanCnic,
         shop_address: resolvedAddress,
-        cnic_front: gpCnicFront,
-        cnic_back: gpCnicBack,
         cnic_front_url: gpCnicFront,
         cnic_back_url: gpCnicBack,
         otp_verified: true,
-        email_verified: true,
+        auth_provider: 'google',
+        google_id: String(googleProfileStep.supaUser?.id || ''),
         ip_address: publicIp || googleProfileStep.publicIp || '',
-        last_ip: publicIp || googleProfileStep.publicIp || '',
         mac_address: googleProfileStep.macAddress,
         device_model: googleProfileStep.deviceModel,
         fingerprint_enabled: true,
         active_session_token: sessionToken,
         force_logout_at: null,
-        forced_logout_at: null,
         force_password_reset: false,
         is_online: true,
         last_seen: nowIso,
-        is_registered: true,
+        last_login_at: nowIso,
         is_self_deleted: false,
         is_deleted: false,
         trial_used: true,
-        account_status: effectiveStatus,
         status: effectiveStatus,
+        role: 'CLIENT',
+        is_owner: false,
+        is_admin: false,
+        is_sub_admin: false,
         is_activated: false,
         is_lifetime: false,
         is_blocked: false,
         block_reason: '',
         subscription_tier: 'TRIAL',
-        trial_start: effectiveTrialStartIso,
-        trial_end: new Date(expiry).toISOString(),
-        trial_start_time: effectiveTrialStart,
+        trial_expires_at: expiry,
         activated_until: expiry,
-        activated_until_ms: expiry,
-        subscription_expiry: expiry,
         last_cloud_sync: now,
+        created_at: nowIso,
+        ...(gps
+          ? {
+              latitude: gps.latitude,
+              longitude: gps.longitude,
+              location_url: gps.locationUrl,
+            }
+          : {}),
+      };
+
+      const newGoogleNetTelemetry = {
+        mac_address: googleProfileStep.macAddress,
+      };
+
+      const newSubPayload = {
+        device_id: activeDeviceId,
+        user_id: activeDeviceId,
+        user_name: cleanName,
+        email: gEmail,
+        phone: cleanPhone,
+        cnic: cleanCnic,
+        cnic_front_url: gpCnicFront,
+        cnic_back_url: gpCnicBack,
+        ...newGoogleNetTelemetry,
+        is_self_deleted: false,
+        is_deleted: false,
+        trial_used: true,
+        status: effectiveStatus,
+        role: 'CLIENT',
+        is_owner: false,
+        is_admin: false,
+        is_sub_admin: false,
+        is_activated: false,
+        is_lifetime: false,
+        is_blocked: false,
+        subscription_tier: 'TRIAL',
+        trial_expires_at: expiry,
+        activated_until: expiry,
+        force_logout_at: null,
+        last_updated: now,
+        updated_at: nowIso,
         created_at: nowIso,
         ...(gps
           ? {
@@ -1801,43 +1804,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
               ...(gps.address ? { gps_address: gps.address } : {}),
             }
           : {}),
-      };
-
-      const resolvedNewGoogleIp = publicIp || googleProfileStep.publicIp || '';
-      const newGoogleNetTelemetry = {
-        ...(resolvedNewGoogleIp
-          ? { ip_address: resolvedNewGoogleIp, last_ip: resolvedNewGoogleIp }
-          : {}),
-        mac_address: googleProfileStep.macAddress,
-      };
-
-      const newSubPayload = {
-        device_id: activeDeviceId,
-        user_name: cleanName,
-        email: gEmail,
-        phone: cleanPhone,
-        cnic: cleanCnic,
-        cnic_front: gpCnicFront,
-        cnic_back: gpCnicBack,
-        cnic_front_url: gpCnicFront,
-        cnic_back_url: gpCnicBack,
-        ...newGoogleNetTelemetry,
-        is_self_deleted: false,
-        trial_used: true,
-        status: effectiveStatus,
-        account_status: effectiveStatus,
-        is_activated: false,
-        is_lifetime: false,
-        is_blocked: false,
-        subscription_tier: 'TRIAL',
-        activated_until: expiry,
-        activated_until_ms: expiry,
-        subscription_expiry: expiry,
-        force_logout_at: null,
-        forced_logout_at: null,
-        last_updated: now,
-        updated_at: nowIso,
-        created_at: nowIso,
       };
 
       const [uRes, subRes] = await Promise.all([
@@ -1889,24 +1855,27 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
           upsert: true,
           payload: {
             device_id: activeDeviceId,
+            user_id: activeDeviceId,
             user_name: cleanName,
             email: gEmail,
             phone: cleanPhone,
             cnic: cleanCnic,
-            cnic_front: gpCnicFront,
-            cnic_back: gpCnicBack,
             cnic_front_url: gpCnicFront,
             cnic_back_url: gpCnicBack,
             ...newGoogleNetTelemetry,
             is_self_deleted: false,
+            is_deleted: false,
             trial_used: true,
             status: effectiveStatus,
-            account_status: effectiveStatus,
+            role: 'CLIENT',
+            is_owner: false,
+            is_admin: false,
+            is_sub_admin: false,
             is_activated: false,
             is_lifetime: false,
             subscription_tier: 'TRIAL',
+            trial_expires_at: expiry,
             activated_until: expiry,
-            activated_until_ms: expiry,
             updated_at: nowIso,
           },
           timeoutMs: 8000,
@@ -2523,7 +2492,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             phone: accountPhone,
             device_id: accountDeviceId,
             otp_code: fallbackOtp,
-            code: fallbackOtp,
             purpose: 'PASSWORD_RESET',
             status: 'PENDING',
             expires_at: expiresAtIso,
@@ -2539,7 +2507,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
               payload: {
                 active_session_token: resetSessionToken,
                 otp_code: fallbackOtp,
-                email_otp: fallbackOtp,
               },
               timeoutMs: 6000,
             }).catch(() => ({ ok: false }))
@@ -2552,7 +2519,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             : `email=ilike.${encodeURIComponent(accountEmail)}`,
           payload: {
             otp_code: fallbackOtp,
-            email_otp: fallbackOtp,
           },
           timeoutMs: 6000,
         }).catch(() => ({ ok: false })),
@@ -2586,11 +2552,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       return false;
     }
 
-    // Password verification (when account has a password_hash or plain password stored)
+    // Password verification (when account has a password_hash or password stored)
     const storedHash = String(matchedUser?.password_hash || '').trim();
-    const storedPlain = String(
-      matchedUser?.plain_password || matchedUser?.password || ''
-    ).trim();
+    const storedPlain = String(matchedUser?.password || '').trim();
     if (!opts.skipPasswordCheck) {
       if (storedHash) {
         if (!opts.password.trim()) {
@@ -2652,16 +2616,8 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
     const latestForceLogoutTs = Math.max(
       parseTimestampMs(matchedUser?.force_logout_at),
-      parseTimestampMs(matchedUser?.forced_logout_at),
-      parseTimestampMs(matchedUser?.forcedLogoutAt),
-      parseTimestampMs(matchedUser?.forceLogoutAt),
       parseTimestampMs(matchedSub?.force_logout_at),
-      parseTimestampMs(matchedSub?.forced_logout_at),
-      parseTimestampMs(matchedSub?.forcedLogoutAt),
-      parseTimestampMs(matchedSub?.forceLogoutAt),
       parseTimestampMs(matchedUac?.force_logout_at),
-      parseTimestampMs(matchedUac?.forced_logout_at),
-      parseTimestampMs(matchedUac?.forcedLogoutAt),
       parseTimestampMs(matchedUac?.forceLogoutAt)
     );
     const safeLoginNow = Math.max(
@@ -2682,29 +2638,30 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
           is_lifetime: true,
           is_blocked: false,
           block_reason: '',
-          account_status: 'ACTIVE',
           status: 'ACTIVE',
           subscription_tier: 'LIFETIME_VIP',
           package_name: 'Lifetime Free VIP Package',
         }
       : {};
 
-    const loginNetTelemetry = {
-      ...(publicIp ? { ip_address: publicIp, last_ip: publicIp } : {}),
+    const loginNetTelemetryUsers = {
+      ...(publicIp ? { ip_address: publicIp } : {}),
+      mac_address: macAddress,
+    };
+    const loginNetTelemetrySubs = {
       mac_address: macAddress,
     };
 
     const commonTelemetryPayload: Record<string, any> = {
       trial_used: true,
-      is_registered: true,
       is_online: true,
       active_session_token: sessionToken,
       force_logout_at: null,
-      forced_logout_at: null,
       force_password_reset: false,
       last_seen: nowIso,
+      last_login_at: nowIso,
       last_cloud_sync: safeLoginNow,
-      ...loginNetTelemetry,
+      ...loginNetTelemetryUsers,
       device_model: deviceModel,
       fingerprint_enabled: true,
       ...ownerVipFields,
@@ -2712,7 +2669,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         ? {
             password_hash: newPasswordHashToSave,
             password: opts.password,
-            plain_password: opts.password,
           }
         : {}),
       ...(gps
@@ -2720,8 +2676,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             latitude: gps.latitude,
             longitude: gps.longitude,
             location_url: gps.locationUrl,
-            ...(gps.city ? { gps_city: gps.city } : {}),
-            ...(gps.address ? { gps_address: gps.address } : {}),
           }
         : {}),
     };
@@ -2775,8 +2729,17 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             email: targetEmailCheck,
             phone: targetPhoneCheck,
             cnic: targetCnicCheck,
-            ...loginNetTelemetry,
+            ...loginNetTelemetrySubs,
             ...ownerVipFields,
+            ...(gps
+              ? {
+                  latitude: gps.latitude,
+                  longitude: gps.longitude,
+                  location_url: gps.locationUrl,
+                  ...(gps.city ? { gps_city: gps.city } : {}),
+                  ...(gps.address ? { gps_address: gps.address } : {}),
+                }
+              : {}),
             last_updated: now,
             updated_at: nowIso,
             created_at: nowIso,
@@ -2806,9 +2769,8 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
               cnic: targetCnicCheck,
               shop_address: '',
               ...(storedHash ? { password_hash: storedHash } : {}),
-              ...(storedPlain ? { password: storedPlain, plain_password: storedPlain } : {}),
+              ...(storedPlain ? { password: storedPlain } : {}),
               otp_verified: true,
-              email_verified: true,
               force_password_reset: false,
               ...commonTelemetryPayload,
               created_at: matchedSub?.created_at || nowIso,
@@ -2826,8 +2788,17 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         subFilter: loginSubFilter,
         userPatchPayload: commonTelemetryPayload,
         subPatchPayload: {
-          ...loginNetTelemetry,
+          ...loginNetTelemetrySubs,
           ...ownerVipFields,
+          ...(gps
+            ? {
+                latitude: gps.latitude,
+                longitude: gps.longitude,
+                location_url: gps.locationUrl,
+                ...(gps.city ? { gps_city: gps.city } : {}),
+                ...(gps.address ? { gps_address: gps.address } : {}),
+              }
+            : {}),
           last_updated: safeLoginNow,
           updated_at: nowIso,
         },
@@ -2852,11 +2823,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
 
     const trialStart =
       [
-        matchedSub?.trial_start_ms,
-        matchedSub?.trial_start_time,
-        matchedUser?.trial_start,
-        matchedUser?.trial_start_time,
-        matchedUac?.trial_start_time,
+        matchedUser?.created_at,
+        matchedSub?.created_at,
+        matchedUac?.trialStartTime,
       ]
         .map(parseTimestampMs)
         .find((t) => t > 0) || now;
@@ -2866,21 +2835,12 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       : Math.max(
           0,
           ...[
-            matchedSub?.activated_until_ms,
             matchedSub?.activated_until,
-            matchedSub?.subscription_expiry,
-            matchedSub?.expiry_date,
-            matchedSub?.expires_at,
-            matchedUser?.activated_until_ms,
+            matchedSub?.trial_expires_at,
             matchedUser?.activated_until,
-            matchedUser?.subscription_expiry,
-            matchedUser?.expiry_date,
-            matchedUser?.expires_at,
-            matchedUac?.subscription_expiry,
-            matchedUac?.expiry_date,
-            matchedUac?.subscriptionExpiresAt,
-            matchedUac?.activatedUntil,
+            matchedUser?.trial_expires_at,
             matchedUac?.activated_until,
+            matchedUac?.activatedUntil,
           ].map(parseTimestampMs)
         );
 
@@ -2914,16 +2874,12 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       shopPhotoUrl: sanitizeImageUrl(matchedUser?.shop_photo_url),
       cnicFrontUrl: sanitizeImageUrl(
         matchedUser?.cnic_front_url ||
-          matchedUser?.cnic_front ||
           matchedSub?.cnic_front_url ||
-          matchedSub?.cnic_front ||
           ''
       ),
       cnicBackUrl: sanitizeImageUrl(
         matchedUser?.cnic_back_url ||
-          matchedUser?.cnic_back ||
           matchedSub?.cnic_back_url ||
-          matchedSub?.cnic_back ||
           ''
       ),
       loggedInAt: safeLoginNow,
@@ -2933,7 +2889,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         : preBlockCheck.isExpired && preBlockCheck.expiresAt
         ? preBlockCheck.expiresAt
         : cloudExpiry > 0
-        ? Math.max(cloudExpiry, trialStart + getTrialDurationMs(masterCfg))
+        ? cloudExpiry
         : trialStart + getTrialDurationMs(masterCfg),
       activeSessionToken: sessionToken,
       userRole: resolvedRole,
@@ -2945,14 +2901,9 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             password_hash: String(matchedUser?.password_hash || '').trim(),
           }
         : {}),
-      ...(String(matchedUser?.plain_password || matchedUser?.password || '').trim()
+      ...(String(matchedUser?.password || '').trim()
         ? {
-            password: String(
-              matchedUser?.plain_password || matchedUser?.password || ''
-            ).trim(),
-            plain_password: String(
-              matchedUser?.plain_password || matchedUser?.password || ''
-            ).trim(),
+            password: String(matchedUser?.password || '').trim(),
           }
         : {}),
       ...(isOwner
@@ -3390,7 +3341,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             phone: accountPhone,
             device_id: accountDeviceId,
             otp_code: fallbackOtp,
-            code: fallbackOtp,
             purpose: 'PASSWORD_RESET',
             status: 'PENDING',
             expires_at: expiresAtIso,
@@ -3406,7 +3356,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
               payload: {
                 active_session_token: resetSessionToken,
                 otp_code: fallbackOtp,
-                email_otp: fallbackOtp,
               },
               timeoutMs: 6000,
             }).catch(() => ({ ok: false }))
@@ -3419,7 +3368,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             : `email=ilike.${encodeURIComponent(accountEmail)}`,
           payload: {
             otp_code: fallbackOtp,
-            email_otp: fallbackOtp,
           },
           timeoutMs: 6000,
         }).catch(() => ({ ok: false })),
@@ -3518,7 +3466,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
             ? callSupabaseProxy({
                 table: 'users',
                 method: 'GET',
-                query: `${fpMatchedAccount.userFilter}&select=id,active_session_token,otp_code,email_otp&limit=1`,
+                query: `${fpMatchedAccount.userFilter}&select=id,active_session_token,otp_code&limit=1`,
                 timeoutMs: 6000,
               }).catch(() => ({ ok: false, data: null }))
             : Promise.resolve({ ok: false, data: null }),
@@ -3543,15 +3491,14 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         const uRow = Array.isArray(uCheck.data) ? uCheck.data[0] : null;
         if (
           checkResetToken(uRow?.active_session_token) ||
-          String(uRow?.otp_code || '').trim() === digitsOnly ||
-          String(uRow?.email_otp || '').trim() === digitsOnly
+          String(uRow?.otp_code || '').trim() === digitsOnly
         ) {
           fallbackMatched = true;
         }
 
         if (!fallbackMatched && Array.isArray(otpRowsRes.data)) {
           fallbackMatched = otpRowsRes.data.some((row: any) => {
-            const rowCode = String(row?.otp_code || row?.code || '').trim();
+            const rowCode = String(row?.otp_code || '').trim();
             const rowStatus = String(row?.status || '').toUpperCase();
             const expMs = row?.expires_at ? Date.parse(row.expires_at) : 0;
             const notExpired = !Number.isFinite(expMs) || expMs <= 0 || nowCheckMs <= expMs;
@@ -3608,10 +3555,8 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       const buildPatchPayload = (): Record<string, any> => ({
         password_hash: newHash,
         password: fpNewPassword,
-        plain_password: fpNewPassword,
         force_password_reset: false,
         otp_verified: true,
-        email_verified: true,
         ...(fpForceResetMode ? {} : { active_session_token: '' }),
       });
 
@@ -4199,51 +4144,95 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         email: cleanEmail,
         cnic: cleanCnic,
         shop_address: cleanAddress || gps?.address || gps?.city || '',
-        cnic_front: cnicFrontPhoto,
-        cnic_back: cnicBackPhoto,
         cnic_front_url: cnicFrontPhoto,
         cnic_back_url: cnicBackPhoto,
         otp_verified: true,
-        email_verified: true,
+        auth_provider: 'email',
         ...(selfiePhoto ? { selfie_url: selfiePhoto } : {}),
         ...(shopPhoto ? { shop_photo_url: shopPhoto } : {}),
         password_hash: effectivePasswordHash,
         ...(effectivePlainPassword
-          ? { password: regPassword, plain_password: regPassword }
+          ? { password: regPassword }
           : {}),
         ...(verifiedOtpDigits
-          ? { otp_code: verifiedOtpDigits, email_otp: verifiedOtpDigits }
+          ? { otp_code: verifiedOtpDigits }
           : {}),
         ip_address: publicIp || '',
-        last_ip: publicIp || '',
         mac_address: macAddress,
         device_model: deviceModel,
         fingerprint_enabled: true,
         active_session_token: sessionToken,
         force_logout_at: null,
-        forced_logout_at: null,
         force_password_reset: false,
         is_online: true,
         last_seen: new Date(trialStartNow).toISOString(),
-        is_registered: true,
+        last_login_at: new Date(trialStartNow).toISOString(),
         is_self_deleted: false,
         is_deleted: false,
         trial_used: true,
-        account_status: accountStatusValue,
         status: accountStatusValue,
+        role: isOwner ? 'OWNER' : 'CLIENT',
+        is_owner: isOwner,
+        is_admin: false,
+        is_sub_admin: false,
         is_activated: isOwner,
         is_lifetime: isOwner,
         is_blocked: false,
         block_reason: '',
         subscription_tier: isOwner ? 'LIFETIME_VIP' : 'TRIAL',
         ...(isOwner ? { package_name: 'Lifetime Free VIP Package' } : {}),
-        trial_start: trialStartIso,
-        ...(isOwner ? {} : { trial_end: expiryIso }),
-        trial_start_time: trialStart,
+        trial_expires_at: expiry,
         activated_until: expiry,
-        activated_until_ms: expiry,
-        subscription_expiry: expiry,
         last_cloud_sync: trialStartNow,
+        created_at: trialStartIso,
+        ...(gps
+          ? {
+              latitude: gps.latitude,
+              longitude: gps.longitude,
+              location_url: gps.locationUrl,
+            }
+          : {}),
+      };
+
+      const signupNetTelemetrySubs = {
+        mac_address: macAddress,
+      };
+
+      const subscriptionPayload = {
+        device_id: activeDeviceId,
+        user_id: activeDeviceId,
+        user_name: cleanName,
+        email: cleanEmail,
+        phone: cleanPhone,
+        cnic: cleanCnic,
+        cnic_front_url: cnicFrontPhoto,
+        cnic_back_url: cnicBackPhoto,
+        ...signupNetTelemetrySubs,
+        password_hash: effectivePasswordHash,
+        ...(effectivePlainPassword
+          ? { password: regPassword }
+          : {}),
+        ...(verifiedOtpDigits
+          ? { otp_code: verifiedOtpDigits }
+          : {}),
+        is_self_deleted: false,
+        is_deleted: false,
+        force_logout_at: null,
+        trial_used: true,
+        status: accountStatusValue,
+        role: isOwner ? 'OWNER' : 'CLIENT',
+        is_owner: isOwner,
+        is_admin: false,
+        is_sub_admin: false,
+        is_activated: isOwner,
+        is_lifetime: isOwner,
+        is_blocked: false,
+        subscription_tier: isOwner ? 'LIFETIME_VIP' : 'TRIAL',
+        ...(isOwner ? { package_name: 'Lifetime Free VIP Package' } : {}),
+        trial_expires_at: expiry,
+        activated_until: expiry,
+        last_updated: trialStartNow,
+        updated_at: new Date(trialStartNow).toISOString(),
         created_at: trialStartIso,
         ...(gps
           ? {
@@ -4254,48 +4243,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
               ...(gps.address ? { gps_address: gps.address } : {}),
             }
           : {}),
-      };
-
-      const signupNetTelemetry = {
-        ...(publicIp ? { ip_address: publicIp, last_ip: publicIp } : {}),
-        mac_address: macAddress,
-      };
-
-      const subscriptionPayload = {
-        device_id: activeDeviceId,
-        user_name: cleanName,
-        email: cleanEmail,
-        phone: cleanPhone,
-        cnic: cleanCnic,
-        cnic_front: cnicFrontPhoto,
-        cnic_back: cnicBackPhoto,
-        cnic_front_url: cnicFrontPhoto,
-        cnic_back_url: cnicBackPhoto,
-        ...signupNetTelemetry,
-        password_hash: effectivePasswordHash,
-        ...(effectivePlainPassword
-          ? { password: regPassword, plain_password: regPassword }
-          : {}),
-        ...(verifiedOtpDigits
-          ? { otp_code: verifiedOtpDigits, email_otp: verifiedOtpDigits }
-          : {}),
-        is_self_deleted: false,
-        force_logout_at: null,
-        forced_logout_at: null,
-        trial_used: true,
-        status: accountStatusValue,
-        account_status: accountStatusValue,
-        is_activated: isOwner,
-        is_lifetime: isOwner,
-        is_blocked: false,
-        subscription_tier: isOwner ? 'LIFETIME_VIP' : 'TRIAL',
-        ...(isOwner ? { package_name: 'Lifetime Free VIP Package' } : {}),
-        activated_until: expiry,
-        activated_until_ms: expiry,
-        subscription_expiry: expiry,
-        last_updated: trialStartNow,
-        updated_at: new Date(trialStartNow).toISOString(),
-        created_at: trialStartIso,
       };
 
       // Strict Database Insert / Reactivation Patch
@@ -4348,24 +4295,27 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
           upsert: true,
           payload: {
             device_id: activeDeviceId,
+            user_id: activeDeviceId,
             user_name: cleanName,
             email: cleanEmail,
             phone: cleanPhone,
             cnic: cleanCnic,
-            cnic_front: cnicFrontPhoto,
-            cnic_back: cnicBackPhoto,
             cnic_front_url: cnicFrontPhoto,
             cnic_back_url: cnicBackPhoto,
-            ...signupNetTelemetry,
+            ...signupNetTelemetrySubs,
             is_self_deleted: false,
+            is_deleted: false,
             trial_used: true,
             status: accountStatusValue,
-            account_status: accountStatusValue,
+            role: isOwner ? 'OWNER' : 'CLIENT',
+            is_owner: isOwner,
+            is_admin: false,
+            is_sub_admin: false,
             is_activated: isOwner,
             is_lifetime: isOwner,
             subscription_tier: isOwner ? 'LIFETIME_VIP' : 'TRIAL',
+            trial_expires_at: expiry,
             activated_until: expiry,
-            activated_until_ms: expiry,
             updated_at: new Date(trialStartNow).toISOString(),
           },
           timeoutMs: 8000,
@@ -4397,7 +4347,7 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         hasPassword: Boolean(regPasswordHash || regPassword.trim()),
         ...(regPasswordHash ? { password_hash: regPasswordHash } : {}),
         ...(regPassword.trim()
-          ? { password: regPassword, plain_password: regPassword }
+          ? { password: regPassword }
           : {}),
         ...(isOwner
           ? {

@@ -57,6 +57,7 @@ import {
   loadActiveSessionToken,
   loadBiometricBinding,
   loadCachedMasterEngineConfig,
+  resolvePackageOrderSpecs,
   sanitizeImageUrl,
   saveAuthSession,
   saveBiometricBinding,
@@ -382,24 +383,27 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
     }
     const pkg = selectedPkg || visiblePackages[0] || packages[0];
     if (!pkg) return;
-    const amountVal = Number(pkg.priceRs ?? pkg.price ?? amountInput ?? 3000);
-    const pkgDurationMonths = Number(pkg.durationMonths ?? 1);
-    const pkgDurationDays =
-      pkgDurationMonths >= 12 ? 365 : pkgDurationMonths >= 6 ? 180 : pkgDurationMonths >= 3 ? 90 : 30;
+    const pkgSpecs = resolvePackageOrderSpecs(pkg, amountInput);
+    const bankObj = bankAccounts.find((b) => b.bankName === bankName) || bankAccounts[0];
     setIsSubmittingOrder(true);
     try {
       const res = await upsertClientSubscriptionOrder({
         deviceId: clientDeviceId,
+        userId: authSession?.userId || clientDeviceId,
         userName: clientNameInput.trim() || authSession?.name || 'Client',
         phone: clientPhoneInput.trim() || authSession?.phone || '',
         email: authSession?.email || '',
         cnic: authSession?.cnic || '',
-        packageName: pkg.name,
-        subscriptionTier: pkg.planCode || 'MONTHLY',
-        amount: amountVal,
-        amountRs: amountVal,
-        durationDays: pkgDurationDays,
+        packageId: pkgSpecs.packageId,
+        packageName: pkgSpecs.packageName,
+        subscriptionTier: pkgSpecs.subscriptionTier,
+        amount: pkgSpecs.amount,
+        durationDays: pkgSpecs.durationDays,
         paymentMethod: bankName,
+        bankAccountId: bankObj?.id,
+        bankName: bankObj?.bankName || bankName,
+        accountTitle: bankObj?.accountTitle,
+        accountNumber: bankObj?.accountNumber,
         lastPaymentTid: cleanTid,
         receiptUrl,
         receiptBase64,
@@ -411,8 +415,8 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
       setActiveOrder({
         tid: cleanTid,
         status: 'PENDING',
-        packageName: pkg.name,
-        amount: amountVal,
+        packageName: pkgSpecs.packageName,
+        amount: pkgSpecs.amount,
         bankName,
         receiptUrl,
       });
@@ -465,10 +469,10 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
         if (row) {
           setCloudUserRecord({
             cnicFrontUrl: String(
-              row.cnic_front_url || row.cnic_front || authSession?.cnicFrontUrl || ''
+              row.cnic_front_url || authSession?.cnicFrontUrl || ''
             ).trim(),
             cnicBackUrl: String(
-              row.cnic_back_url || row.cnic_back || authSession?.cnicBackUrl || ''
+              row.cnic_back_url || authSession?.cnicBackUrl || ''
             ).trim(),
             selfieUrl: String(row.selfie_url || authSession?.selfieUrl || '').trim(),
             shopPhotoUrl: String(row.shop_photo_url || authSession?.shopPhotoUrl || '').trim(),
@@ -554,7 +558,7 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
       let res = await callSupabaseProxy({
         table: 'users',
         method: 'GET',
-        query: `${filter}&select=password_hash,plain_password,password&limit=1`,
+        query: `${filter}&select=password_hash,password&limit=1`,
         timeoutMs: 6000,
       });
       if (!res.ok && res.status === 400) {
@@ -576,12 +580,12 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
         setCloudPasswordChecked(true);
         if (found && authSession && !localHasPassword) {
           const pwHash = String(uRow?.password_hash || '').trim();
-          const pwPlain = String(uRow?.plain_password || uRow?.password || '').trim();
+          const pwPlain = String(uRow?.password || '').trim();
           const syncedSess: ClientAuthSession = {
             ...authSession,
             hasPassword: true,
             ...(pwHash ? { password_hash: pwHash } : {}),
-            ...(pwPlain ? { password: pwPlain, plain_password: pwPlain } : {}),
+            ...(pwPlain ? { password: pwPlain } : {}),
           };
           saveAuthSession(syncedSess);
           onUpdateAuthSession?.(syncedSess);
@@ -753,7 +757,6 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
             phone: authSession?.phone || '',
             device_id: clientDeviceId,
             otp_code: fallbackOtp,
-            code: fallbackOtp,
             purpose: 'PASSWORD_RESET',
             status: 'PENDING',
             expires_at: expIso,
@@ -766,7 +769,6 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
           email,
           phone: authSession?.phone,
           otpCode: fallbackOtp,
-          emailOtp: fallbackOtp,
           preserveActiveSessionToken: true,
         }),
       ]);
@@ -843,7 +845,7 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
               callSupabaseProxy({
                 table: 'users',
                 method: 'GET',
-                query: `device_id=eq.${encodeURIComponent(clientDeviceId)}&select=otp_code,email_otp,active_session_token&limit=1`,
+                query: `device_id=eq.${encodeURIComponent(clientDeviceId)}&select=otp_code,active_session_token&limit=1`,
                 timeoutMs: 6000,
               }),
               callSupabaseProxy({
@@ -860,7 +862,7 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
             };
             const uRow = Array.isArray(uCheck.data) ? uCheck.data[0] : null;
             if (
-              [uRow?.otp_code, uRow?.email_otp, uRow?.active_session_token].some(
+              [uRow?.otp_code, uRow?.active_session_token].some(
                 (v) => extractOtpDigits(v) === cleanOtp
               )
             ) {
@@ -869,7 +871,7 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
             if (!otpMatched && Array.isArray(otpRowsRes.data)) {
               otpMatched = otpRowsRes.data.some(
                 (r: any) =>
-                  String(r?.otp_code || r?.code || '').trim() === cleanOtp &&
+                  String(r?.otp_code || '').trim() === cleanOtp &&
                   String(r?.status || '').toUpperCase() !== 'USED'
               );
             }
@@ -907,7 +909,6 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
           ...authSession,
           hasPassword: true,
           password: newPasswordInput,
-          plain_password: newPasswordInput,
           password_hash: newHash,
         };
         saveAuthSession(updatedSess);
@@ -1047,10 +1048,14 @@ export const ClientProfileHubModal: React.FC<ClientProfileHubModalProps> = ({
     ? 'LIFETIME VIP (OWNER)'
     : cloudAccessInfo?.status === 'FREE'
     ? 'FREE VIP ACTIVE'
-    : cloudAccessInfo?.status === 'ACTIVE'
-    ? 'PRO ACTIVE'
     : cloudAccessInfo?.status === 'BLOCKED'
     ? 'BLOCKED'
+    : daysRemaining <= 0
+    ? cloudAccessInfo?.status === 'ACTIVE'
+      ? 'PRO EXPIRED (0 DAYS)'
+      : 'TRIAL EXPIRED (0 DAYS)'
+    : cloudAccessInfo?.status === 'ACTIVE'
+    ? 'PRO ACTIVE'
     : 'FREE TRIAL ACTIVE';
 
   const [brokenImgFlags, setBrokenImgFlags] = useState<Record<string, boolean>>({});

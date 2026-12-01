@@ -151,14 +151,13 @@ export interface ClientAuthSession {
   userRole?: BossUserRole;
   hasPassword?: boolean;
   password?: string;
-  plain_password?: string;
   password_hash?: string;
 }
 
 export function hasUserPasswordSet(record: any): boolean {
   if (!record || typeof record !== 'object') return false;
   if (record.hasPassword === true) return true;
-  const candidates = [record.password, record.plain_password, record.password_hash];
+  const candidates = [record.password, record.password_hash];
   return candidates.some((v) => {
     const s = String(v ?? '').trim();
     return s.length > 0 && s.toLowerCase() !== 'null' && s.toLowerCase() !== 'undefined';
@@ -1586,7 +1585,7 @@ export function normalizeExpiryEpochMs(val: any, nowMs = Date.now()): number {
 }
 
 /**
- * Safely computes remaining subscription days from subscription_expiry / activated_until / remaining_days.
+ * Safely computes remaining subscription days from activated_until / trial_expires_at.
  * Always converts ms timestamps (> 1000000000000) via Math.ceil((expiryMs - nowMs) / 86400000)
  * so raw timestamps can never appear as absurd day counts (e.g. 10936006d).
  */
@@ -1599,6 +1598,9 @@ export function computeRemainingSubscriptionDays(params: {
 
   if (params.expiresAt !== null && params.expiresAt !== undefined && params.expiresAt !== '') {
     const rawNum = Number(params.expiresAt);
+    if (Number.isFinite(rawNum) && rawNum <= 0) {
+      return 0;
+    }
     if (Number.isFinite(rawNum) && rawNum > 0 && rawNum <= 36500) {
       return Math.max(1, Math.ceil(rawNum));
     }
@@ -1616,6 +1618,9 @@ export function computeRemainingSubscriptionDays(params: {
     params.remainingDays !== ''
   ) {
     const remNum = Number(params.remainingDays);
+    if (Number.isFinite(remNum) && remNum <= 0) {
+      return 0;
+    }
     if (Number.isFinite(remNum) && remNum > 0) {
       if (remNum > 1e9) {
         const expMs = normalizeExpiryEpochMs(remNum, nowMs);
@@ -1632,6 +1637,99 @@ export function computeRemainingSubscriptionDays(params: {
   }
 
   return null;
+}
+
+export interface ResolvedPackageOrderSpecs {
+  packageId: string;
+  packageName: string;
+  subscriptionTier: 'MONTHLY' | 'QUARTERLY' | 'HALF_YEARLY' | 'YEARLY' | 'LIFETIME_VIP';
+  durationDays: number;
+  amount: number;
+}
+
+/**
+ * Resolves exact package_id, package_name, subscription_tier, duration_days, and numeric amount
+ * from any package object without hardcoding 'MONTHLY' or 30 days.
+ */
+export function resolvePackageOrderSpecs(
+  pkg: any,
+  fallbackAmount?: any
+): ResolvedPackageOrderSpecs {
+  const packageId = String(pkg?.id || pkg?.package_id || pkg?.planCode || '').trim();
+  const packageName = String(
+    pkg?.name || pkg?.package_name || pkg?.title || 'Monthly Pro Plan'
+  ).trim();
+  const rawPrice = pkg?.priceRs ?? pkg?.price_rs ?? pkg?.price ?? pkg?.amount ?? fallbackAmount ?? 0;
+  const parsedAmount = Number(rawPrice);
+  const amount = Number.isFinite(parsedAmount) && parsedAmount >= 0 ? parsedAmount : 0;
+
+  const explicitDays = Number(pkg?.duration_days ?? pkg?.durationDays ?? 0);
+  const explicitMonths = Number(pkg?.durationMonths ?? pkg?.duration_months ?? 0);
+  const rawCode = String(
+    pkg?.planCode || pkg?.subscription_tier || pkg?.tier || packageName || ''
+  )
+    .trim()
+    .toUpperCase();
+
+  let subscriptionTier: ResolvedPackageOrderSpecs['subscriptionTier'] = 'MONTHLY';
+  if (rawCode.includes('LIFETIME') || rawCode.includes('VIP')) {
+    subscriptionTier = 'LIFETIME_VIP';
+  } else if (
+    rawCode.includes('YEAR') ||
+    rawCode.includes('ANNUAL') ||
+    rawCode === '1Y' ||
+    explicitDays >= 360 ||
+    explicitMonths >= 12
+  ) {
+    subscriptionTier = 'YEARLY';
+  } else if (
+    rawCode.includes('HALF') ||
+    rawCode.includes('SEMI') ||
+    rawCode === '6M' ||
+    (explicitDays >= 170 && explicitDays < 360) ||
+    (explicitMonths >= 6 && explicitMonths < 12)
+  ) {
+    subscriptionTier = 'HALF_YEARLY';
+  } else if (
+    rawCode.includes('QUARTER') ||
+    rawCode === '3M' ||
+    (explicitDays >= 80 && explicitDays < 170) ||
+    (explicitMonths >= 3 && explicitMonths < 6)
+  ) {
+    subscriptionTier = 'QUARTERLY';
+  } else {
+    subscriptionTier = 'MONTHLY';
+  }
+
+  let durationDays = 30;
+  if (Number.isFinite(explicitDays) && explicitDays > 0) {
+    durationDays = Math.round(explicitDays);
+  } else if (Number.isFinite(explicitMonths) && explicitMonths > 0) {
+    durationDays =
+      explicitMonths >= 12
+        ? 365
+        : explicitMonths >= 6
+        ? 180
+        : explicitMonths >= 3
+        ? 90
+        : Math.round(explicitMonths * 30);
+  } else if (subscriptionTier === 'LIFETIME_VIP') {
+    durationDays = 36500;
+  } else if (subscriptionTier === 'YEARLY') {
+    durationDays = 365;
+  } else if (subscriptionTier === 'HALF_YEARLY') {
+    durationDays = 180;
+  } else if (subscriptionTier === 'QUARTERLY') {
+    durationDays = 90;
+  }
+
+  return {
+    packageId: packageId || subscriptionTier,
+    packageName,
+    subscriptionTier,
+    durationDays,
+    amount,
+  };
 }
 
 export interface ExistingComboMatchResult {
@@ -1656,9 +1754,9 @@ export async function fetchDuplicateCheckRows(
   timeoutMs = 7000
 ): Promise<{ ok: boolean; rows: any[]; error?: string }> {
   const queries = [
-    'select=id,email,phone,cnic,device_id,mac_address,ip_address,account_status,status,is_self_deleted,is_deleted,trial_used,trial_start,trial_start_time,trial_end,activated_until,activated_until_ms,subscription_expiry,expires_at,is_activated,is_lifetime,allow_multi_account,allow_multiple_accounts&limit=500',
-    'select=id,email,phone,cnic,device_id,mac_address,account_status,status,is_self_deleted,is_deleted,trial_used,trial_start,trial_end,activated_until,is_activated,allow_multi_account&limit=500',
-    'select=id,email,phone,cnic,device_id,mac_address,account_status,status,trial_start,activated_until,allow_multi_account&limit=500',
+    'select=id,email,phone,cnic,device_id,mac_address,ip_address,status,is_self_deleted,is_deleted,trial_used,trial_expires_at,activated_until,is_activated,is_lifetime,allow_multi_account&limit=500',
+    'select=id,email,phone,cnic,device_id,mac_address,status,is_self_deleted,is_deleted,trial_used,activated_until,is_activated,allow_multi_account&limit=500',
+    'select=id,email,phone,cnic,device_id,mac_address,status,activated_until,allow_multi_account&limit=500',
     'select=id,email,phone,cnic,device_id,allow_multi_account&limit=500',
     'select=email,phone,cnic,device_id&limit=500',
   ];
@@ -1698,25 +1796,12 @@ export function computeExpiredTrialCarryForward(
   const priorExpiries: number[] = [];
   for (const r of matchedRows || []) {
     if (!r || typeof r !== 'object') continue;
-    const s = [
-      r.trial_start_ms,
-      r.trial_start_time,
-      r.trial_start,
-      r.registered_at_epoch_ms,
-      r.trialStartTime,
-    ]
+    const s = [r.created_at, r.trialStartTime]
       .map(parseTimestampMs)
       .find((t) => t > 0);
     if (s) priorStarts.push(s);
 
-    const e = [
-      r.activated_until_ms,
-      r.activated_until,
-      r.trial_end,
-      r.trial_expires_at,
-      r.subscription_expiry,
-      r.expires_at,
-    ]
+    const e = [r.activated_until, r.trial_expires_at]
       .map(parseTimestampMs)
       .find((t) => t > 0);
     if (e) priorExpiries.push(e);
@@ -1861,10 +1946,8 @@ export function findExistingAccountComboMatch(params: {
       matchedRows.some(
         (r) =>
           r?.allow_multi_account === true ||
-          r?.allow_multiple_accounts === true ||
           r?.allowMultiAccount === true ||
-          String(r?.allow_multi_account || '').toLowerCase() === 'true' ||
-          String(r?.allow_multiple_accounts || '').toLowerCase() === 'true'
+          String(r?.allow_multi_account || '').toLowerCase() === 'true'
       )
   );
 
@@ -1875,7 +1958,7 @@ export function findExistingAccountComboMatch(params: {
     (r) =>
       r?.is_self_deleted === true ||
       String(r?.is_self_deleted || '').toLowerCase() === 'true' ||
-      String(r?.account_status || r?.status || '').trim().toUpperCase() === 'SELF_DELETED'
+      String(r?.status || '').trim().toUpperCase() === 'SELF_DELETED'
   );
   const hasPriorTrialOrAccount = Boolean(
     matchedTrialAbuseFields.length > 0 || isSelfDeletedMatch
@@ -1922,10 +2005,8 @@ export function checkIsMultiAccountAllowed(rows: any[]): boolean {
     if (!r || typeof r !== 'object') return false;
     return (
       r?.allow_multi_account === true ||
-      r?.allow_multiple_accounts === true ||
       r?.allowMultiAccount === true ||
       String(r?.allow_multi_account || '').toLowerCase() === 'true' ||
-      String(r?.allow_multiple_accounts || '').toLowerCase() === 'true' ||
       r?.is_owner === true ||
       r?.isOwner === true ||
       String(r?.role || '').trim().toUpperCase() === 'OWNER'
@@ -1942,7 +2023,6 @@ export function sortRowsByLatestTimestamp(rows: any[]): any[] {
       parseTimestampMs(r.last_updated),
       parseTimestampMs(r.last_seen),
       parseTimestampMs(r.last_cloud_sync),
-      parseTimestampMs(r.forced_logout_at),
       parseTimestampMs(r.force_logout_at),
       parseTimestampMs(r.created_at)
     );
@@ -2011,7 +2091,7 @@ export function evaluateClientAccessState(params: {
           r.is_self_deleted === true ||
           String(r.is_self_deleted || '').toLowerCase() === 'true' ||
           ['DELETED', 'REMOVED', 'SELF_DELETED'].includes(
-            String(r.account_status || r.status || '').trim().toUpperCase()
+            String(r.status || '').trim().toUpperCase()
           ))
     );
 
@@ -2034,8 +2114,7 @@ export function evaluateClientAccessState(params: {
         parseTimestampMs(r?.updated_at),
         parseTimestampMs(r?.last_cloud_sync),
         parseTimestampMs(r?.last_seen),
-        parseTimestampMs(r?.force_logout_at),
-        parseTimestampMs(r?.forced_logout_at)
+        parseTimestampMs(r?.force_logout_at)
       );
 
       if (targetUserId && rId && rId === targetUserId) score += 100;
@@ -2174,22 +2253,14 @@ export function evaluateClientAccessState(params: {
   const cloudDeviceId =
     resetDeviceId || liveDeviceCandidates[0] || allDeviceCandidates[0] || '';
 
-  // Check if Admin triggered RESET_ OR force_logout_at / forced_logout_at is newer than session.loggedInAt
+  // Check if Admin triggered RESET_ OR force_logout_at is newer than session.loggedInAt
   const liveForceLogoutTs = Math.max(
     parseTimestampMs(matchedUser?.force_logout_at),
-    parseTimestampMs(matchedUser?.forced_logout_at),
-    parseTimestampMs(matchedUser?.forcedLogoutAt),
-    parseTimestampMs(matchedUser?.forceLogoutAt),
-    parseTimestampMs(matchedSub?.force_logout_at),
-    parseTimestampMs(matchedSub?.forced_logout_at),
-    parseTimestampMs(matchedSub?.forcedLogoutAt),
-    parseTimestampMs(matchedSub?.forceLogoutAt)
+    parseTimestampMs(matchedSub?.force_logout_at)
   );
   const uacForceLogoutTs = Math.max(
     parseTimestampMs(matchedUac?.force_logout_at),
-    parseTimestampMs(matchedUac?.forced_logout_at),
-    parseTimestampMs(matchedUac?.forceLogoutAt),
-    parseTimestampMs(matchedUac?.forcedLogoutAt)
+    parseTimestampMs(matchedUac?.forceLogoutAt)
   );
   const liveSyncWatermark = Math.max(
     sessionLoggedInAt,
@@ -2233,7 +2304,6 @@ export function evaluateClientAccessState(params: {
         (r.is_blocked === true ||
           String(r.is_blocked || '').toLowerCase() === 'true' ||
           r.isBlocked === true ||
-          ['BLOCKED', 'SUSPENDED', 'BANNED'].includes(String(r.account_status || '').trim().toUpperCase()) ||
           ['BLOCKED', 'SUSPENDED', 'BANNED'].includes(String(r.status || '').trim().toUpperCase()))
     );
 
@@ -2309,74 +2379,47 @@ export function evaluateClientAccessState(params: {
   const parsedCloudExpiry = Math.max(
     0,
     ...[
-      matchedSub?.activated_until_ms,
       matchedSub?.activated_until,
-      matchedSub?.subscription_expiry,
-      matchedSub?.expiry_date,
-      matchedSub?.expiryDate,
-      matchedSub?.expires_at,
       matchedSub?.trial_expires_at,
-      matchedUser?.activated_until_ms,
       matchedUser?.activated_until,
-      matchedUser?.subscription_expiry,
-      matchedUser?.expiry_date,
-      matchedUser?.expiryDate,
-      matchedUser?.expires_at,
-      matchedUser?.trial_end,
-      matchedUac?.subscription_expiry,
-      matchedUac?.expiry_date,
-      matchedUac?.expiryDate,
-      matchedUac?.expires_at,
-      matchedUac?.subscriptionExpiresAt,
-      matchedUac?.activatedUntil,
+      matchedUser?.trial_expires_at,
       matchedUac?.activated_until,
-      matchedUac?.activated_until_ms,
+      matchedUac?.activatedUntil,
       matchedUac?.trialExpiresAt,
     ].map((v) => normalizeExpiryEpochMs(v, expiryRefNow))
   );
-  const fallbackRemainingDaysExpiry =
-    parsedCloudExpiry > 0
-      ? parsedCloudExpiry
-      : Math.max(
-          0,
-          ...[
-            matchedSub?.remaining_days,
-            matchedUser?.remaining_days,
-            matchedUac?.remaining_days,
-          ].map((v) => normalizeExpiryEpochMs(v, expiryRefNow))
-        );
-  const rawCloudExpiry = fallbackRemainingDaysExpiry;
+  const rawCloudExpiry = parsedCloudExpiry;
 
+  const hasCloudRecord = Boolean(matchedUser || matchedSub);
   const rawTrialStart =
     [
-      matchedSub?.trial_start_ms,
-      matchedSub?.trial_start_time,
-      matchedUser?.trial_start,
-      matchedUser?.trial_start_time,
-      matchedUser?.registered_at_epoch_ms,
-      matchedUac?.trial_start_time,
+      matchedSub?.created_at,
+      matchedUser?.created_at,
       matchedUac?.trialStartTime,
       session?.trialStartTime,
-      session?.loggedInAt,
+      !hasCloudRecord ? session?.loggedInAt : 0,
     ]
       .map(parseTimestampMs)
       .find((t) => t > 0) || 0;
 
-  const isRowExplicitlyActivated = (r: any) =>
-    Boolean(
-      r &&
-        (r.is_activated === true ||
-          String(r.is_activated || '').toLowerCase() === 'true' ||
-          r.isPaidActive === true ||
-          ['ACTIVE', 'APPROVED'].includes(String(r.account_status || '').trim().toUpperCase()) ||
-          ['ACTIVE', 'APPROVED'].includes(String(r.status || '').trim().toUpperCase()))
+  const isRowExplicitlyActivated = (r: any) => {
+    if (!r) return false;
+    if (r.is_activated === false || String(r.is_activated || '').toLowerCase() === 'false') {
+      return false;
+    }
+    return Boolean(
+      r.is_activated === true ||
+        String(r.is_activated || '').toLowerCase() === 'true' ||
+        r.isPaidActive === true ||
+        ['ACTIVE', 'APPROVED'].includes(String(r.status || '').trim().toUpperCase())
     );
+  };
 
   const userExplicitTrialRevoke = Boolean(
     matchedUser &&
       matchedUser.is_activated === false &&
       ['TRIAL', 'EXPIRED', 'PENDING'].includes(
-        String(matchedUser.account_status || matchedUser.status || '').trim().toUpperCase()
+        String(matchedUser.status || '').trim().toUpperCase()
       ) &&
       (!matchedSub ||
         parseTimestampMs(matchedUser.last_cloud_sync || matchedUser.updated_at) >
@@ -2429,7 +2472,7 @@ export function evaluateClientAccessState(params: {
       const dynamicTrialExpiry = rawTrialStart > 0 ? rawTrialStart + trialDurationMs : 0;
       expiresAt =
         rawCloudExpiry > 0
-          ? Math.max(rawCloudExpiry, dynamicTrialExpiry)
+          ? rawCloudExpiry
           : dynamicTrialExpiry > 0
           ? dynamicTrialExpiry
           : session?.trialExpiresAt || null;
@@ -2443,7 +2486,7 @@ export function evaluateClientAccessState(params: {
     tier = 'TRIAL';
     const dynamicTrialExpiry = rawTrialStart > 0 ? rawTrialStart + trialDurationMs : 0;
     if (rawCloudExpiry > 0) {
-      expiresAt = Math.max(rawCloudExpiry, dynamicTrialExpiry);
+      expiresAt = rawCloudExpiry;
     } else if (dynamicTrialExpiry > 0) {
       expiresAt = dynamicTrialExpiry;
     } else if (session?.trialExpiresAt) {
@@ -2465,9 +2508,7 @@ export function evaluateClientAccessState(params: {
       r &&
         (r.is_deleted === true ||
           String(r.is_deleted || '').toLowerCase() === 'true' ||
-          ['DELETED', 'REMOVED'].includes(
-            String(r.account_status || r.status || '').trim().toUpperCase()
-          ))
+          ['DELETED', 'REMOVED'].includes(String(r.status || '').trim().toUpperCase()))
     );
 
   const isRowSelfDeleted = (r: any) =>
@@ -2475,7 +2516,7 @@ export function evaluateClientAccessState(params: {
       r &&
         (r.is_self_deleted === true ||
           String(r.is_self_deleted || '').toLowerCase() === 'true' ||
-          String(r.account_status || r.status || '').trim().toUpperCase() === 'SELF_DELETED')
+          String(r.status || '').trim().toUpperCase() === 'SELF_DELETED')
     );
 
   const blockRulesMatch =
@@ -2511,14 +2552,15 @@ export function evaluateClientAccessState(params: {
     ? 'Aapka account delete ho chuka hai. Dobara access ke liye Signup / Login karein.'
     : '';
 
-  // Keep carried-forward / explicitly expired trial users expired even if Admin changes global trialDays
-  if (!isOwnerUser && status === 'TRIAL' && !isPaidActivated && !isLifetimeFlag) {
+  // Strictly lock expired accounts when is_activated === false & status === 'EXPIRED' or timestamp <= now (zero 30-day fallback!)
+  if (!isOwnerUser && !isPaidActivated && !isLifetimeFlag) {
     const isExplicitlyExpiredTrial = [matchedUser, matchedSub, matchedUac].some(
       (r) =>
         r &&
-        (['EXPIRED', 'TRIAL_EXPIRED'].includes(
-          String(r.account_status || r.status || '').trim().toUpperCase()
-        ) ||
+        (['EXPIRED', 'TRIAL_EXPIRED'].includes(String(r.status || '').trim().toUpperCase()) ||
+          (r.is_activated === false &&
+            rawCloudExpiry > 0 &&
+            rawCloudExpiry <= effectiveServerNowMs) ||
           ((r.trial_used === true || String(r.trial_used || '').toLowerCase() === 'true') &&
             rawCloudExpiry > 0 &&
             rawCloudExpiry <= effectiveServerNowMs))
@@ -2544,6 +2586,10 @@ export function evaluateClientAccessState(params: {
       status !== 'FREE' &&
       status !== 'BLOCKED' &&
       (clockTampered ||
+        (!isPaidActivated &&
+          [matchedUser, matchedSub].some((r) =>
+            ['EXPIRED', 'TRIAL_EXPIRED'].includes(String(r?.status || '').trim().toUpperCase())
+          )) ||
         (expiresAt !== null &&
           expiresAt > 0 &&
           effectiveServerNowMs > 0 &&
@@ -2682,13 +2728,21 @@ export async function syncGpsToSupabaseUser(
   identifiers?: { email?: string; phone?: string }
 ): Promise<void> {
   if (!gps || !Number.isFinite(gps.latitude) || !Number.isFinite(gps.longitude)) return;
-  const payload = {
+  const nowMs = Date.now();
+  const usersGpsPayload = {
+    latitude: gps.latitude,
+    longitude: gps.longitude,
+    location_url: gps.locationUrl,
+    last_cloud_sync: nowMs,
+  };
+  const subsGpsPayload = {
     latitude: gps.latitude,
     longitude: gps.longitude,
     location_url: gps.locationUrl,
     ...(gps.city ? { gps_city: gps.city } : {}),
     ...(gps.address ? { gps_address: gps.address } : {}),
-    last_cloud_sync: Date.now(),
+    last_cloud_sync: nowMs,
+    last_updated: nowMs,
   };
 
   const cleanDev = String(deviceId || '').trim();
@@ -2698,14 +2752,14 @@ export async function syncGpsToSupabaseUser(
         table: 'users',
         method: 'PATCH',
         query: `device_id=eq.${encodeURIComponent(cleanDev)}`,
-        payload,
+        payload: usersGpsPayload,
         timeoutMs: 6000,
       }),
       callSupabaseProxy({
         table: 'subscriptions',
         method: 'PATCH',
         query: `device_id=eq.${encodeURIComponent(cleanDev)}`,
-        payload,
+        payload: subsGpsPayload,
         timeoutMs: 6000,
       }),
     ]);
@@ -2719,7 +2773,7 @@ export async function syncGpsToSupabaseUser(
         table: 'users',
         method: 'PATCH',
         query: `email=eq.${encodeURIComponent(cleanEmail)}`,
-        payload,
+        payload: usersGpsPayload,
         timeoutMs: 6000,
       }),
     ]);
@@ -3507,7 +3561,7 @@ export async function collectAndSyncUserTelemetryToSupabase(params: {
     });
 
     const payload: Record<string, any> = {
-      ...(ip ? { ip_address: ip, last_ip: ip } : {}),
+      ...(ip ? { ip_address: ip } : {}),
       mac_address: mac,
       device_model: model,
       fingerprint_enabled: Boolean(bio),
@@ -3528,13 +3582,11 @@ export async function collectAndSyncUserTelemetryToSupabase(params: {
         : {}),
       ...(params.session?.cnicFrontUrl
         ? {
-            cnic_front: params.session.cnicFrontUrl,
             cnic_front_url: params.session.cnicFrontUrl,
           }
         : {}),
       ...(params.session?.cnicBackUrl
         ? {
-            cnic_back: params.session.cnicBackUrl,
             cnic_back_url: params.session.cnicBackUrl,
           }
         : {}),
@@ -3551,7 +3603,6 @@ export async function collectAndSyncUserTelemetryToSupabase(params: {
             is_lifetime: true,
             is_blocked: false,
             block_reason: '',
-            account_status: 'ACTIVE',
             status: 'ACTIVE',
             subscription_tier: 'LIFETIME_VIP',
             package_name: 'Lifetime Free VIP Package',
@@ -3566,7 +3617,6 @@ export async function collectAndSyncUserTelemetryToSupabase(params: {
 
     const devQuery = `device_id=eq.${encodeURIComponent(params.deviceId)}`;
     const networkTelemetry = {
-      ...(ip ? { ip_address: ip, last_ip: ip } : {}),
       mac_address: mac,
     };
 
@@ -3949,16 +3999,21 @@ export async function fetchMultiKeyUserRecords(params: {
  */
 export async function upsertClientSubscriptionOrder(params: {
   deviceId: string;
+  userId?: string;
   userName: string;
   phone: string;
   email: string;
   cnic: string;
+  packageId?: string;
   packageName: string;
   subscriptionTier: string;
   amount: number;
-  amountRs?: number;
   durationDays?: number;
   paymentMethod: string;
+  bankAccountId?: string;
+  bankName?: string;
+  accountTitle?: string;
+  accountNumber?: string;
   lastPaymentTid: string;
   receiptUrl?: string;
   receiptBase64?: string;
@@ -3966,23 +4021,23 @@ export async function upsertClientSubscriptionOrder(params: {
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
   const cleanDev = String(params.deviceId || '').trim();
+  const cleanUserId = String(params.userId || cleanDev).trim();
   const cleanPhone = String(params.phone || '').trim();
 
-  const resolvedAmount = Number(params.amountRs ?? params.amount ?? 3000);
-  const resolvedDurationDays = Number(
-    params.durationDays ||
-      (params.subscriptionTier === 'YEARLY' ||
-      params.subscriptionTier === 'ANNUAL' ||
-      params.subscriptionTier === '1Y'
-        ? 365
-        : params.subscriptionTier === 'SEMI_ANNUAL' ||
-          params.subscriptionTier === 'HALF_YEARLY' ||
-          params.subscriptionTier === '6M'
-        ? 180
-        : params.subscriptionTier === 'QUARTERLY' || params.subscriptionTier === '3M'
-        ? 90
-        : 30)
+  const resolvedSpecs = resolvePackageOrderSpecs(
+    {
+      id: params.packageId,
+      name: params.packageName,
+      planCode: params.subscriptionTier,
+      priceRs: params.amount,
+      duration_days: params.durationDays,
+    },
+    params.amount
   );
+  const resolvedAmount = resolvedSpecs.amount;
+  const resolvedDurationDays = resolvedSpecs.durationDays;
+  const resolvedTier = resolvedSpecs.subscriptionTier;
+  const resolvedPackageId = resolvedSpecs.packageId;
 
   const lookupFilters: string[] = [];
   if (cleanDev) {
@@ -3993,84 +4048,67 @@ export async function upsertClientSubscriptionOrder(params: {
   }
 
   let existingRow: any = null;
-  let schemaSampleRow: any = null;
   if (lookupFilters.length > 0) {
     const orFilter = `or=(${Array.from(new Set(lookupFilters)).join(',')})`;
     const lookupRes = await callSupabaseProxy({
       table: 'subscriptions',
       method: 'GET',
-      query: `${orFilter}&select=*&limit=5`,
+      query: `${orFilter}&select=id,device_id,phone&limit=5`,
       timeoutMs: 8000,
     });
     if (lookupRes.ok && Array.isArray(lookupRes.data) && lookupRes.data.length > 0) {
-      schemaSampleRow = lookupRes.data[0];
       existingRow =
         lookupRes.data.find((r: any) => String(r?.device_id || '').trim() === cleanDev) ||
         lookupRes.data[0];
     }
   }
 
-  if (!schemaSampleRow && params.receiptBase64) {
-    const probeRes = await callSupabaseProxy({
-      table: 'subscriptions',
-      method: 'GET',
-      query: 'select=*&limit=1',
-      timeoutMs: 6000,
-    });
-    if (probeRes.ok && Array.isArray(probeRes.data) && probeRes.data.length > 0) {
-      schemaSampleRow = probeRes.data[0];
-    }
-  }
-
-  const supportsReceiptBase64 = Boolean(
-    schemaSampleRow && Object.prototype.hasOwnProperty.call(schemaSampleRow, 'receipt_base64')
-  );
   const resolvedReceiptUrl = params.receiptUrl || params.receiptBase64 || '';
+  const resolvedBankName = String(params.bankName || params.paymentMethod || '').trim();
 
   const basePayload: Record<string, any> = {
     device_id: cleanDev,
+    user_id: cleanUserId,
     user_name: params.userName || 'Client',
     phone: cleanPhone,
     email: params.email || '',
     cnic: params.cnic || '',
+    ...(resolvedPackageId ? { package_id: resolvedPackageId } : {}),
     package_name: params.packageName,
-    subscription_tier: params.subscriptionTier || 'MONTHLY',
+    subscription_tier: resolvedTier,
     amount: resolvedAmount,
-    amount_rs: resolvedAmount,
     duration_days: resolvedDurationDays,
     payment_method: params.paymentMethod,
+    ...(resolvedBankName ? { bank_name: resolvedBankName } : {}),
     last_payment_tid: params.lastPaymentTid,
     ...(resolvedReceiptUrl ? { receipt_url: resolvedReceiptUrl } : {}),
-    ...(supportsReceiptBase64 && params.receiptBase64 ? { receipt_base64: params.receiptBase64 } : {}),
     status: 'PENDING',
-    payment_status: 'PENDING',
     last_updated: now,
     updated_at: nowIso,
   };
 
   // 1. Insert dedicated PENDING row into payment_requests so Admin Panel & Autobot pick it up cleanly
   const paymentRequestPayload: Record<string, any> = {
+    ...(existingRow?.id ? { subscription_row_id: String(existingRow.id) } : {}),
     device_id: cleanDev,
-    user_id: cleanDev,
+    user_id: cleanUserId,
     user_name: params.userName || 'Client',
-    name: params.userName || 'Client',
     phone: cleanPhone,
     email: String(params.email || '').trim().toLowerCase(),
     cnic: params.cnic || '',
+    ...(resolvedPackageId ? { package_id: resolvedPackageId } : {}),
     package_name: params.packageName,
-    subscription_tier: params.subscriptionTier || 'MONTHLY',
+    subscription_tier: resolvedTier,
     amount: resolvedAmount,
-    amount_rs: resolvedAmount,
     duration_days: resolvedDurationDays,
+    ...(params.bankAccountId ? { bank_account_id: params.bankAccountId } : {}),
+    ...(resolvedBankName ? { bank_name: resolvedBankName } : {}),
+    ...(params.accountTitle ? { account_title: params.accountTitle } : {}),
+    ...(params.accountNumber ? { account_number: params.accountNumber } : {}),
     payment_method: params.paymentMethod,
     tid: params.lastPaymentTid,
-    last_payment_tid: params.lastPaymentTid,
-    ...(resolvedReceiptUrl
-      ? { receipt_url: resolvedReceiptUrl, screenshot_url: resolvedReceiptUrl }
-      : {}),
-    ...(params.receiptBase64 ? { receipt_base64: params.receiptBase64 } : {}),
+    ...(resolvedReceiptUrl ? { receipt_url: resolvedReceiptUrl } : {}),
     status: 'PENDING',
-    payment_status: 'PENDING',
     created_at: nowIso,
     updated_at: nowIso,
   };
@@ -4083,7 +4121,7 @@ export async function upsertClientSubscriptionOrder(params: {
     timeoutMs: 12000,
   });
 
-  // 2. Sync subscription row strictly as PENDING (NEVER set account_status='APPROVED' or is_activated=true)
+  // 2. Sync subscription row strictly as PENDING (NEVER set status='APPROVED' or is_activated=true)
   let subWriteRes: { ok: boolean; error?: string; status?: number };
   if (existingRow) {
     const patchQuery = existingRow.id
@@ -4113,7 +4151,7 @@ export async function upsertClientSubscriptionOrder(params: {
     });
   }
 
-  // 3. Patch users with ONLY payment_status: 'PENDING' and last_payment_tid
+  // 3. Patch users with ONLY last_payment_tid, package_name, subscription_tier, and sync stamp
   const cleanEmail = String(params.email || '').trim().toLowerCase();
   const userTargetFilters: string[] = [];
   if (cleanDev && !cleanDev.startsWith('RESET_')) {
@@ -4126,10 +4164,11 @@ export async function upsertClientSubscriptionOrder(params: {
 
   if (userTargetFilters.length > 0) {
     const userPendingPatch = {
-      payment_status: 'PENDING',
       last_payment_tid: params.lastPaymentTid,
       package_name: params.packageName,
+      subscription_tier: resolvedTier,
       last_cloud_sync: now,
+      updated_at: nowIso,
     };
     await callSupabaseProxy({
       table: 'users',
@@ -4176,7 +4215,6 @@ export async function syncUserPasswordAndOtpToCloud(params: {
   }
   if (params.plainPassword) {
     payload.password = params.plainPassword;
-    payload.plain_password = params.plainPassword;
   }
   if (params.otpCode) {
     payload.otp_code = params.otpCode;
@@ -4187,17 +4225,8 @@ export async function syncUserPasswordAndOtpToCloud(params: {
   if (params.activeSessionToken) {
     payload.active_session_token = params.activeSessionToken;
   }
-  if (params.emailOtp) {
-    payload.email_otp = params.emailOtp;
-  }
-  if (params.smsOtp) {
-    payload.sms_otp = params.smsOtp;
-  }
-  if (params.otpVerified) {
+  if (params.otpVerified || params.emailVerified) {
     payload.otp_verified = true;
-  }
-  if (params.emailVerified) {
-    payload.email_verified = true;
   }
   if (typeof params.forcePasswordReset === 'boolean') {
     payload.force_password_reset = params.forcePasswordReset;
@@ -4273,7 +4302,6 @@ export async function syncEmailOtpVerifiedStatus(params: {
 
   const payload = {
     otp_verified: true,
-    email_verified: true,
     last_cloud_sync: Date.now(),
   };
 
@@ -4330,17 +4358,15 @@ export async function deleteClientAccountInSupabase(params: {
 
   const nowIso = new Date().toISOString();
   const userSoftDeletePayload = {
-    account_status: 'SELF_DELETED',
     status: 'SELF_DELETED',
     is_self_deleted: true,
     trial_used: true,
     is_online: false,
     active_session_token: null,
-    self_deleted_at: nowIso,
     last_seen: nowIso,
+    updated_at: nowIso,
   };
   const subSoftDeletePayload = {
-    account_status: 'SELF_DELETED',
     status: 'SELF_DELETED',
     is_self_deleted: true,
     trial_used: true,
@@ -4420,12 +4446,10 @@ export async function bindAccountSessionAcrossTables(params: {
   const clearFlagsPayload = {
     active_session_token: params.sessionToken,
     force_logout_at: null,
-    forced_logout_at: null,
     force_password_reset: false,
   };
   const subClearFlags = {
     force_logout_at: null,
-    forced_logout_at: null,
   };
 
   const patchWith409Recovery = async (
