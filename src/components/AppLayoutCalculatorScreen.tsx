@@ -151,8 +151,11 @@ import { Capacitor } from '@capacitor/core';
 import {
   canvasesToPdfBlob,
   canvasToPdfBlob,
+  dataUrlToFile,
   downloadBlobFile,
+  downloadFilesSequentially,
   shareOrDownloadFile,
+  shareOrDownloadFiles,
   triggerNativeOrIframePrint,
 } from '../utils/bossPdfExporter';
 
@@ -322,6 +325,111 @@ interface AppLayoutCalculatorScreenProps {
   onMarkSupportMessagesRead?: () => void;
   isOnline?: boolean;
 }
+
+const DimensionInput: React.FC<{
+  inches: number;
+  unit: MeasurementUnit;
+  onCommitInches: (inches: number) => void;
+  className?: string;
+}> = ({ inches, unit, onCommitInches, className }) => {
+  const [text, setText] = useState(() => formatDimValueOnly(inches, unit));
+
+  useEffect(() => {
+    setText(formatDimValueOnly(inches, unit));
+  }, [inches, unit]);
+
+  return (
+    <input
+      type="text"
+      value={text}
+      onChange={(e) => setText(e.target.value)}
+      onBlur={() => {
+        const parsed = parseDimToInches(text, unit);
+        if (parsed > 0) {
+          onCommitInches(parsed);
+          setText(formatDimValueOnly(parsed, unit));
+        } else {
+          setText(formatDimValueOnly(inches, unit));
+        }
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.currentTarget.blur();
+        }
+      }}
+      className={className}
+    />
+  );
+};
+
+const drawBackgroundImageWithFit = (
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  boxW: number,
+  boxH: number,
+  keepProportions: boolean,
+  fitStyle?: 'FILL' | 'CROP' | 'FIT'
+) => {
+  const iw = img.naturalWidth || img.width || boxW;
+  const ih = img.naturalHeight || img.height || boxH;
+  if (keepProportions || fitStyle === 'FIT') {
+    const scale = Math.min(boxW / iw, boxH / ih);
+    const dw = iw * scale;
+    const dh = ih * scale;
+    const dx = (boxW - dw) / 2;
+    const dy = (boxH - dh) / 2;
+    ctx.drawImage(img, dx, dy, dw, dh);
+  } else if (fitStyle === 'CROP') {
+    const scale = Math.max(boxW / iw, boxH / ih);
+    const dw = iw * scale;
+    const dh = ih * scale;
+    const dx = (boxW - dw) / 2;
+    const dy = (boxH - dh) / 2;
+    ctx.drawImage(img, dx, dy, dw, dh);
+  } else {
+    ctx.drawImage(img, 0, 0, boxW, boxH);
+  }
+};
+
+const detectImageSurfaceIsLight = (
+  img: HTMLImageElement | null,
+  _opacity: number,
+  brightness: number,
+  darknessAlpha: number
+): boolean => {
+  if (!img) return false;
+  try {
+    const c = document.createElement('canvas');
+    c.width = 24;
+    c.height = 24;
+    const ctx = c.getContext('2d');
+    if (!ctx) return false;
+    // Sample against white paper at full image opacity so light/white letterheads are always detected accurately
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, 24, 24);
+    ctx.save();
+    ctx.globalAlpha = 1;
+    try {
+      ctx.filter = `brightness(${Math.round(brightness * 100)}%)`;
+    } catch {}
+    ctx.drawImage(img, 0, 0, 24, 24);
+    ctx.restore();
+    if (darknessAlpha > 0) {
+      ctx.fillStyle = `rgba(2, 3, 6, ${darknessAlpha})`;
+      ctx.fillRect(0, 0, 24, 24);
+    }
+    const { data } = ctx.getImageData(4, 5, 16, 14);
+    let totalLuma = 0;
+    let count = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      totalLuma += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      count++;
+    }
+    return count > 0 && totalLuma / count >= 140;
+  } catch {
+    return false;
+  }
+};
 
 export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps> = (props) => {
   const {
@@ -610,8 +718,10 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
   const [preparedExportAssets, setPreparedExportAssets] = useState<{
     title: string;
     pngFile: File;
+    pngFiles: File[];
     pdfFile: File;
     pngUrl: string;
+    pngUrls: string[];
     pdfUrl: string;
   } | null>(null);
   const [isPreparingExport, setIsPreparingExport] = useState(false);
@@ -627,7 +737,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
   const a4WrapperRef = useRef<HTMLDivElement | null>(null);
   const [a4Scale, setA4Scale] = useState<number>(1);
   const [quoteZoom, setQuoteZoom] = useState<number>(1);
-  const [quoteRefNumber] = useState<string>(
+  const [quoteRefNumber, setQuoteRefNumber] = useState<string>(
     () => `#BOSS-${Math.floor(Date.now() / 1000).toString().slice(-4)}`
   );
   const pinchStateRef = useRef<{ startDist: number; startZoom: number } | null>(null);
@@ -723,6 +833,42 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
       : !bundledLetterheadImgFailed
       ? bossLetterheadCleanImg
       : '';
+
+  const [letterheadImageIsLight, setLetterheadImageIsLight] = useState(false);
+  useEffect(() => {
+    let active = true;
+    if (!layoutConfig.showLetterheadBackground || !safeLetterheadBgUrl) {
+      setLetterheadImageIsLight(false);
+      return;
+    }
+    const img = new Image();
+    if (/^https?:\/\//i.test(safeLetterheadBgUrl)) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.onload = () => {
+      if (!active) return;
+      const isLight = detectImageSurfaceIsLight(
+        img,
+        layoutConfig.letterheadOpacity ?? 1,
+        layoutConfig.letterheadBrightness ?? 1.15,
+        Math.max(0, Math.min(0.85, (layoutConfig.backgroundDarkness ?? 0) / 100))
+      );
+      setLetterheadImageIsLight(isLight);
+    };
+    img.onerror = () => {
+      if (active) setLetterheadImageIsLight(false);
+    };
+    img.src = safeLetterheadBgUrl;
+    return () => {
+      active = false;
+    };
+  }, [
+    safeLetterheadBgUrl,
+    layoutConfig.showLetterheadBackground,
+    layoutConfig.letterheadOpacity,
+    layoutConfig.letterheadBrightness,
+    layoutConfig.backgroundDarkness,
+  ]);
 
   // Active Shop Logo for Quotation & Charts (falls back to Official Golden Lion Main Icon if no custom Shop Logo is set or URL fails)
   const activeShopLogoUrl = !shopLogoImgFailed
@@ -1064,25 +1210,84 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
     return currentOuter;
   };
 
-  const getAllCutPieces = (overrideFrameType: string | null = null): CutPiece[] => {
+  type QuoteSnapshotParams = {
+    windows: WindowItem[];
+    dgWindows: DgWindowItem[];
+    doors: DoorItem[];
+    fixframes: FixFrameItem[];
+    openableWindows: OpenableWindowItem[];
+    slidingDoors: SlidingDoorItem[];
+    projectExtras: ExtraPiece[];
+    ctxGauge: string;
+    ctxGaugeMode: 'ON' | 'OFF';
+    ctxColor: string;
+    ctxFrameType: string;
+    ctxGlassMode: 'ON' | 'OFF';
+    ctxGlassGauge: string;
+    ctxGlassColor: string;
+    glassFittingOption: 'FIX_RUBBER' | 'U_PVC';
+    measurementUnit: MeasurementUnit;
+    rates: Record<string, Record<string, Record<string, number>>>;
+    glassRates: Record<string, Record<string, number>>;
+    customSections: string[];
+    hiddenSections: string[];
+    hardwareRate: number;
+    markupPct: number;
+    transportRent: number;
+    labourCost: number;
+    layoutConfig: ClientAppLayoutControlConfig;
+  };
+
+  const liveQuoteSnapshot: QuoteSnapshotParams = {
+    windows,
+    dgWindows,
+    doors,
+    fixframes,
+    openableWindows,
+    slidingDoors,
+    projectExtras,
+    ctxGauge,
+    ctxGaugeMode,
+    ctxColor,
+    ctxFrameType,
+    ctxGlassMode,
+    ctxGlassGauge,
+    ctxGlassColor,
+    glassFittingOption,
+    measurementUnit,
+    rates,
+    glassRates,
+    customSections,
+    hiddenSections,
+    hardwareRate,
+    markupPct,
+    transportRent,
+    labourCost,
+    layoutConfig,
+  };
+
+  const getAllCutPiecesFromSnapshot = (
+    snap: QuoteSnapshotParams,
+    overrideFrameType: string | null = null
+  ): CutPiece[] => {
     const all: CutPiece[] = [];
     const targetFt =
       overrideFrameType === 'OFF'
         ? null
         : overrideFrameType !== null
         ? overrideFrameType
-        : ctxFrameType !== 'OFF'
-        ? ctxFrameType
+        : snap.ctxFrameType !== 'OFF'
+        ? snap.ctxFrameType
         : null;
 
-    const masterGaugeActive = ctxGaugeMode === 'ON';
+    const masterGaugeActive = snap.ctxGaugeMode === 'ON';
 
     const resolveOuter = (currentOuter: string) =>
       resolveOuterFrameSection(currentOuter, targetFt);
 
-    windows.forEach((w, idx) => {
+    snap.windows.forEach((w, idx) => {
       const effFt = targetFt || (w.frameType ? w.frameType : 'C');
-      const effGauge = normalizeGauge(masterGaugeActive ? ctxGauge : w.sectionGauge);
+      const effGauge = normalizeGauge(masterGaugeActive ? snap.ctxGauge : w.sectionGauge);
       const winWithEff = { ...w, frameType: effFt, sectionGauge: effGauge };
       const src = `Window #${idx + 1} (${w.panelCount} Palay)`;
       computeSlidingWindowPieces(winWithEff, effFt, windowFormula, fSectionFormula).forEach((p) => {
@@ -1095,14 +1300,14 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
       });
     });
 
-    dgWindows.forEach((dw, idx) => {
+    snap.dgWindows.forEach((dw, idx) => {
       const effFt =
         targetFt === 'F' || targetFt === 'C'
           ? targetFt
           : dw.frameType === 'F'
           ? 'F'
           : 'C';
-      const effGauge = normalizeGauge(masterGaugeActive ? ctxGauge : dw.sectionGauge);
+      const effGauge = normalizeGauge(masterGaugeActive ? snap.ctxGauge : dw.sectionGauge);
       const dwWithEff: DgWindowItem = { ...dw, frameType: effFt, sectionGauge: effGauge };
       const src = `DG.Window #${idx + 1} (${dw.panelCount} Palay)`;
       computeDgWindowPieces(dwWithEff, effFt, dgWindowFormula, fSectionFormula).forEach((p) => {
@@ -1115,10 +1320,10 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
       });
     });
 
-    doors.forEach((d, idx) => {
+    snap.doors.forEach((d, idx) => {
       const src = `Door #${idx + 1}`;
       const effOuter = resolveOuter(d.outer);
-      const effGauge = normalizeGauge(masterGaugeActive ? ctxGauge : d.sectionGauge);
+      const effGauge = normalizeGauge(masterGaugeActive ? snap.ctxGauge : d.sectionGauge);
       computeOpenablePieces(
         d.width,
         d.height,
@@ -1129,16 +1334,16 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
         d.extras,
         effGauge,
         fSectionFormula,
-        d.d59Qty,
-        d.d59aQty,
+        0,
+        0,
         d.d52Qty
       ).forEach((p) => all.push({ ...p, source: src, gauge: effGauge }));
     });
 
-    fixframes.forEach((f, idx) => {
+    snap.fixframes.forEach((f, idx) => {
       const src = `Fix Frame #${idx + 1}`;
       const effOuter = resolveOuter(f.outer);
-      const effGauge = normalizeGauge(masterGaugeActive ? ctxGauge : f.sectionGauge);
+      const effGauge = normalizeGauge(masterGaugeActive ? snap.ctxGauge : f.sectionGauge);
       computeOpenablePieces(
         f.width,
         f.height,
@@ -1151,14 +1356,20 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
         fSectionFormula,
         f.d59Qty,
         f.d59aQty,
-        f.d52Qty
+        0,
+        {
+          d59HeightQty: f.d59HeightQty,
+          d59WidthQty: f.d59WidthQty,
+          d59aHeightQty: f.d59aHeightQty,
+          d59aWidthQty: f.d59aWidthQty,
+        }
       ).forEach((p) => all.push({ ...p, source: src, gauge: effGauge }));
     });
 
-    openableWindows.forEach((op, idx) => {
+    snap.openableWindows.forEach((op, idx) => {
       const src = `Openable Window #${idx + 1}`;
       const effOuter = resolveOuter(op.outer);
-      const effGauge = normalizeGauge(masterGaugeActive ? ctxGauge : op.sectionGauge);
+      const effGauge = normalizeGauge(masterGaugeActive ? snap.ctxGauge : op.sectionGauge);
       computeOpenablePieces(
         op.width,
         op.height,
@@ -1169,16 +1380,16 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
         op.extras,
         effGauge,
         fSectionFormula,
-        op.d59Qty,
-        op.d59aQty,
+        0,
+        0,
         op.d52Qty
       ).forEach((p) => all.push({ ...p, source: src, gauge: effGauge }));
     });
 
-    slidingDoors.forEach((sd, idx) => {
+    snap.slidingDoors.forEach((sd, idx) => {
       const src = `Sliding Door #${idx + 1} (${sd.panelCount} Palay)`;
       const effOuter = targetFt ? (targetFt === 'F' ? 'F' : targetFt === 'C' ? 'NORMAL' : targetFt) : sd.outer;
-      const effGauge = normalizeGauge(masterGaugeActive ? ctxGauge : sd.sectionGauge);
+      const effGauge = normalizeGauge(masterGaugeActive ? snap.ctxGauge : sd.sectionGauge);
       computeSlidingDoorPieces(
         { ...sd, outer: effOuter, sectionGauge: effGauge },
         slidingDoorFormula,
@@ -1192,9 +1403,9 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
       );
     });
 
-    projectExtras.forEach((ex, idx) => {
+    snap.projectExtras.forEach((ex, idx) => {
       if (ex.lengthFt > 0 && ex.qty > 0) {
-        const effGauge = masterGaugeActive ? ctxGauge : ex.gauge || ctxGauge;
+        const effGauge = masterGaugeActive ? snap.ctxGauge : ex.gauge || snap.ctxGauge;
         all.push({
           section: ex.section,
           length: ex.lengthFt * 12.0,
@@ -1209,14 +1420,20 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
     return all;
   };
 
-  const resolveCanonicalSectionCode = (rawSection: string): string => {
+  const getAllCutPieces = (overrideFrameType: string | null = null): CutPiece[] =>
+    getAllCutPiecesFromSnapshot(liveQuoteSnapshot, overrideFrameType);
+
+  const resolveCanonicalSectionCode = (
+    rawSection: string,
+    customSecList: string[] = customSections
+  ): string => {
     const trimmed = String(rawSection || '').trim();
     if (!trimmed) return '';
     const norm = normalizeSectionCode(trimmed);
     if (!norm) return trimmed.toUpperCase();
     const defaultHit = DEFAULT_SECTIONS.find((s) => normalizeSectionCode(s) === norm);
     if (defaultHit) return defaultHit;
-    const customHit = customSections.find((s) => normalizeSectionCode(s) === norm);
+    const customHit = customSecList.find((s) => normalizeSectionCode(s) === norm);
     if (customHit) return customHit;
     const labelHit = Object.keys(SECTION_LABELS).find((s) => normalizeSectionCode(s) === norm);
     if (labelHit) return labelHit;
@@ -1241,21 +1458,25 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
     ctxGlassColor,
   });
 
-  const calculateQuotation = (overrideFt: string = ctxFrameType): QuotationResult => {
-    const visiblePieces = getAllCutPieces(overrideFt).filter(
+  const calculateQuotationFromSnapshot = (
+    snap: QuoteSnapshotParams,
+    overrideFt: string = snap.ctxFrameType
+  ): QuotationResult => {
+    const snapDeletedSecs = snap.layoutConfig.deletedSections || [];
+    const visiblePieces = getAllCutPiecesFromSnapshot(snap, overrideFt).filter(
       (p) =>
-        !hiddenSections.some((h) => isSectionCodeMatch(h, p.section)) &&
-        !deletedSecs.some((d) => isSectionCodeMatch(d, p.section))
+        !snap.hiddenSections.some((h) => isSectionCodeMatch(h, p.section)) &&
+        !snapDeletedSecs.some((d) => isSectionCodeMatch(d, p.section))
     );
     const buckets: Record<string, { displaySec: string; gauge: string; pieces: CutPiece[] }> = {};
     visiblePieces.forEach((p) => {
-      const effectiveGauge = p.gauge || ctxGauge;
+      const effectiveGauge = p.gauge || snap.ctxGauge;
       const pGauge = pricingGaugeForSection(p.section, effectiveGauge);
       const normSec = normalizeSectionCode(p.section) || p.section.trim().toUpperCase();
       const key = `${normSec}|${pGauge}`;
       if (!buckets[key]) {
         buckets[key] = {
-          displaySec: resolveCanonicalSectionCode(p.section),
+          displaySec: resolveCanonicalSectionCode(p.section, snap.customSections),
           gauge: pGauge,
           pieces: [],
         };
@@ -1274,7 +1495,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
         totalBars += info.count;
         totalFt += info.count * Number(lenStr);
       });
-      const rate = resolveSectionRate(rates, g, ctxColor, sec);
+      const rate = resolveSectionRate(snap.rates, g, snap.ctxColor, sec);
       const cost = totalFt * rate;
       if (totalBars > 0) {
         alumRows.push({
@@ -1290,31 +1511,49 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
     });
 
     // Discount (%) deduction from Aluminium Subtotal (Replaces Markup %)
-    const safeMarkup = Number(markupPct) || 0;
-    const safeHwRate = Number(hardwareRate) || 0;
+    const safeMarkup = Number(snap.markupPct) || 0;
+    const safeHwRate = Number(snap.hardwareRate) || 0;
     const discountAmount = alumSubtotal * (Math.max(0, safeMarkup) / 100.0);
     const alumWithMarkup = Math.max(0, alumSubtotal - discountAmount);
 
     const totalUnits =
-      windows.reduce((s, i) => s + (Number(i.qty) || 0), 0) +
-      dgWindows.reduce((s, i) => s + (Number(i.qty) || 0), 0) +
-      doors.reduce((s, i) => s + (Number(i.qty) || 0), 0) +
-      fixframes.reduce((s, i) => s + (Number(i.qty) || 0), 0) +
-      openableWindows.reduce((s, i) => s + (Number(i.qty) || 0), 0) +
-      slidingDoors.reduce((s, i) => s + (Number(i.qty) || 0), 0);
+      snap.windows.reduce((s, i) => s + (Number(i.qty) || 0), 0) +
+      snap.dgWindows.reduce((s, i) => s + (Number(i.qty) || 0), 0) +
+      snap.doors.reduce((s, i) => s + (Number(i.qty) || 0), 0) +
+      snap.fixframes.reduce((s, i) => s + (Number(i.qty) || 0), 0) +
+      snap.openableWindows.reduce((s, i) => s + (Number(i.qty) || 0), 0) +
+      snap.slidingDoors.reduce((s, i) => s + (Number(i.qty) || 0), 0);
 
-    const hardwareTotal = layoutConfig.showHardwareRow ? totalUnits * safeHwRate : 0;
+    const hardwareTotal = snap.layoutConfig.showHardwareRow ? totalUnits * safeHwRate : 0;
+
+    const snapGlassCuts = computeGlassCutsForState({
+      windows: snap.windows,
+      dgWindows: snap.dgWindows,
+      doors: snap.doors,
+      fixframes: snap.fixframes,
+      openableWindows: snap.openableWindows,
+      slidingDoors: snap.slidingDoors,
+      glassFormulas,
+      windowFormula,
+      dgWindowFormula,
+      slidingDoorFormula,
+      glassFittingOption: snap.glassFittingOption,
+      measurementUnit: snap.measurementUnit,
+      ctxGlassMode: snap.ctxGlassMode,
+      ctxGlassGauge: snap.ctxGlassGauge,
+      ctxGlassColor: snap.ctxGlassColor,
+    });
 
     const glassGroupMap: Record<string, { sqft: number; rate: number }> = {};
-    glassCuts.forEach((cut) => {
+    snapGlassCuts.forEach((cut) => {
       const key =
         cut.glassGauge === 'DG'
           ? `DG Glass ${cut.glassColor}`
           : `${cut.glassGauge}mm ${cut.glassColor}`;
       const rate =
         Number(
-          glassRates[cut.glassGauge]?.[cut.glassColor] ??
-            (cut.glassGauge === 'DG' ? glassRates['DG']?.['CLEAR'] ?? 450 : 240)
+          snap.glassRates[cut.glassGauge]?.[cut.glassColor] ??
+            (cut.glassGauge === 'DG' ? snap.glassRates['DG']?.['CLEAR'] ?? 450 : 240)
         ) || 0;
       const cur = glassGroupMap[key] || { sqft: 0, rate };
       glassGroupMap[key] = { sqft: cur.sqft + (Number(cut.sqft) || 0), rate };
@@ -1328,15 +1567,15 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
     }));
 
     const glassTotal = glassLines.reduce((s, l) => s + (Number(l.total) || 0), 0);
-    const effTransport = layoutConfig.showTransportRow ? Number(transportRent) || 0 : 0;
-    const effLabour = layoutConfig.showLabourRow ? Number(labourCost) || 0 : 0;
+    const effTransport = snap.layoutConfig.showTransportRow ? Number(snap.transportRent) || 0 : 0;
+    const effLabour = snap.layoutConfig.showLabourRow ? Number(snap.labourCost) || 0 : 0;
     const grandTotal = alumWithMarkup + hardwareTotal + glassTotal + effTransport + effLabour;
 
     return {
       aluminiumRows: alumRows,
       alumTotal: alumSubtotal,
       alumWithMarkup,
-      markupPct,
+      markupPct: snap.markupPct,
       totalUnits,
       hardwareTotal,
       glassTotal,
@@ -1346,6 +1585,9 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
       grandTotal,
     };
   };
+
+  const calculateQuotation = (overrideFt: string = ctxFrameType): QuotationResult =>
+    calculateQuotationFromSnapshot(liveQuoteSnapshot, overrideFt);
 
   const allPiecesVisible = getAllCutPieces().filter(
     (p) =>
@@ -1368,6 +1610,267 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
 
   const totalGlassPieces = glassCuts.reduce((sum, g) => sum + (Number(g.pieces) || 0), 0);
   const totalGlassSqFt = glassCuts.reduce((sum, g) => sum + (Number(g.sqft) || 0), 0);
+
+  // Unified Official Quotation Page Planner (100% shared across Live Preview, Save Pic, Share, PDF, Print & History)
+  type QuotePageBlock =
+    | { kind: 'ITEMS_HEADER' }
+    | { kind: 'ITEM_ROW'; item: { col1: string; col2: string; col3: string } }
+    | { kind: 'ALUM_HEADER' }
+    | { kind: 'ALUM_ROW'; row: AluminiumCostRow }
+    | { kind: 'TOTALS_CARD' };
+
+  const buildQuotationLayoutPlan = (
+    hasBgPic: boolean,
+    snap: QuoteSnapshotParams = liveQuoteSnapshot,
+    quoteRes: QuotationResult = activeQuote,
+    savedTotalsFallback?: {
+      alumTotal: number;
+      hardwareTotal: number;
+      glassTotal: number;
+      transportRent: number;
+      labourCost: number;
+      grandTotal: number;
+    }
+  ) => {
+    const itemEntries: { col1: string; col2: string; col3: string }[] = [];
+    snap.windows.forEach((w, idx) => {
+      itemEntries.push({
+        col1: `Window #${idx + 1} (${w.panelCount || 2}-Panel ${w.frameType})`,
+        col2: `${formatDim(w.width, snap.measurementUnit)} × ${formatDim(w.height, snap.measurementUnit)} · ${formatGaugeLabel(w.sectionGauge)}`,
+        col3: `Qty: ${w.qty || 1}`,
+      });
+    });
+    snap.dgWindows.forEach((w, idx) => {
+      itemEntries.push({
+        col1: `DG Window #${idx + 1} (${w.panelCount || 2}-Panel ${w.frameType})`,
+        col2: `${formatDim(w.width, snap.measurementUnit)} × ${formatDim(w.height, snap.measurementUnit)} · ${formatGaugeLabel(w.sectionGauge)}`,
+        col3: `Qty: ${w.qty || 1}`,
+      });
+    });
+    snap.doors.forEach((d, idx) => {
+      itemEntries.push({
+        col1: `Door #${idx + 1} (${d.outer})`,
+        col2: `${formatDim(d.width, snap.measurementUnit)} × ${formatDim(d.height, snap.measurementUnit)} · ${formatGaugeLabel(d.sectionGauge)}`,
+        col3: `Qty: ${d.qty || 1}`,
+      });
+    });
+    snap.fixframes.forEach((f, idx) => {
+      itemEntries.push({
+        col1: `Fix Frame #${idx + 1} (${f.outer})`,
+        col2: `${formatDim(f.width, snap.measurementUnit)} × ${formatDim(f.height, snap.measurementUnit)} · ${formatGaugeLabel(f.sectionGauge)}`,
+        col3: `Qty: ${f.qty || 1}`,
+      });
+    });
+    snap.openableWindows.forEach((o, idx) => {
+      itemEntries.push({
+        col1: `Openable #${idx + 1} (${o.outer})`,
+        col2: `${formatDim(o.width, snap.measurementUnit)} × ${formatDim(o.height, snap.measurementUnit)} · ${formatGaugeLabel(o.sectionGauge)}`,
+        col3: `Qty: ${o.qty || 1}`,
+      });
+    });
+    snap.slidingDoors.forEach((s, idx) => {
+      itemEntries.push({
+        col1: `Sliding Door #${idx + 1} (${s.panelCount || 2}-Panel ${s.outer})`,
+        col2: `${formatDim(s.width, snap.measurementUnit)} × ${formatDim(s.height, snap.measurementUnit)} · ${formatGaugeLabel(s.sectionGauge)}`,
+        col3: `Qty: ${s.qty || 1}`,
+      });
+    });
+    snap.projectExtras.forEach((ex, idx) => {
+      itemEntries.push({
+        col1: `Extra #${idx + 1} (${ex.section})`,
+        col2: `${ex.lengthFt} ft · ${formatGaugeLabel(ex.gauge)}`,
+        col3: `Qty: ${ex.qty || 1}`,
+      });
+    });
+
+    const summaryLines: {
+      label: string;
+      value: string;
+      tone?: 'muted' | 'green' | 'amber' | 'grand';
+    }[] = savedTotalsFallback
+      ? (() => {
+          const linesOut: {
+            label: string;
+            value: string;
+            tone?: 'muted' | 'green' | 'amber' | 'grand';
+          }[] = [
+            {
+              label: 'Aluminium Net Total (Saved):',
+              value: `Rs ${Math.round(savedTotalsFallback.alumTotal).toLocaleString()}`,
+              tone: 'amber',
+            },
+          ];
+          if (savedTotalsFallback.hardwareTotal > 0) {
+            linesOut.push({
+              label: `Hardware (${quoteRes.totalUnits} units):`,
+              value: `Rs ${Math.round(savedTotalsFallback.hardwareTotal).toLocaleString()}`,
+            });
+          }
+          if (savedTotalsFallback.glassTotal > 0) {
+            linesOut.push({
+              label: 'Glass Total Bill:',
+              value: `Rs ${Math.round(savedTotalsFallback.glassTotal).toLocaleString()}`,
+            });
+          }
+          if (savedTotalsFallback.transportRent > 0) {
+            linesOut.push({
+              label: 'Transport Rent:',
+              value: `Rs ${Math.round(savedTotalsFallback.transportRent).toLocaleString()}`,
+            });
+          }
+          if (savedTotalsFallback.labourCost > 0) {
+            linesOut.push({
+              label: 'Labour / Installation:',
+              value: `Rs ${Math.round(savedTotalsFallback.labourCost).toLocaleString()}`,
+            });
+          }
+          linesOut.push({
+            label: 'NET GRAND TOTAL:',
+            value: `Rs ${Math.round(savedTotalsFallback.grandTotal).toLocaleString()}`,
+            tone: 'grand',
+          });
+          return linesOut;
+        })()
+      : (() => {
+          const linesOut: {
+            label: string;
+            value: string;
+            tone?: 'muted' | 'green' | 'amber' | 'grand';
+          }[] = [
+            {
+              label: 'Aluminium Gross Total:',
+              value: `Rs ${Math.round(quoteRes.alumTotal).toLocaleString()}`,
+            },
+          ];
+          if (snap.layoutConfig.showDiscountRow) {
+            linesOut.push({
+              label: `Discount (${snap.markupPct}%):`,
+              value: `- Rs ${Math.round(
+                Math.max(0, quoteRes.alumTotal - quoteRes.alumWithMarkup)
+              ).toLocaleString()}`,
+              tone: 'green',
+            });
+          }
+          linesOut.push({
+            label: 'Aluminium Net Total (After Discount):',
+            value: `Rs ${Math.round(quoteRes.alumWithMarkup).toLocaleString()}`,
+            tone: 'amber',
+          });
+          if (snap.layoutConfig.showHardwareRow) {
+            linesOut.push({
+              label: `Hardware (${quoteRes.totalUnits} units × Rs ${snap.hardwareRate}):`,
+              value: `Rs ${Math.round(quoteRes.hardwareTotal).toLocaleString()}`,
+            });
+          }
+          quoteRes.glassLines.forEach((gl) => {
+            linesOut.push({
+              label: `${gl.description} (${gl.sqft.toFixed(1)} sq.ft @ Rs ${gl.rate}):`,
+              value: `Rs ${Math.round(gl.total).toLocaleString()}`,
+            });
+          });
+          if (snap.layoutConfig.showTransportRow && quoteRes.transportRent > 0) {
+            linesOut.push({
+              label: 'Transport Rent:',
+              value: `Rs ${Math.round(quoteRes.transportRent).toLocaleString()}`,
+            });
+          }
+          if (snap.layoutConfig.showLabourRow && quoteRes.labourCost > 0) {
+            linesOut.push({
+              label: 'Labour / Installation:',
+              value: `Rs ${Math.round(quoteRes.labourCost).toLocaleString()}`,
+            });
+          }
+          linesOut.push({
+            label: 'NET GRAND TOTAL:',
+            value: `Rs ${Math.round(quoteRes.grandTotal).toLocaleString()}`,
+            tone: 'grand',
+          });
+          return linesOut;
+        })();
+
+    const a4H = 1556;
+    const offsetPx = Math.max(
+      0,
+      Math.min(220, Math.round((snap.layoutConfig.topHeaderOffset ?? 0) * (1100 / 794)))
+    );
+    const rowGapPxCanvas = Math.round(
+      Math.max(0, Math.min(150, snap.layoutConfig.contentRowSpacing ?? 10)) * (1100 / 794)
+    );
+    const isDigitalHdr = (snap.layoutConfig.headerStyle || 'USE_PIC_HEADER') === 'DIGITAL_HEADER';
+    const headerBottomY = 142 + offsetPx;
+    const customerStripY = (isDigitalHdr || !hasBgPic ? headerBottomY : 24 + offsetPx) + rowGapPxCanvas;
+    const startY = customerStripY + 46;
+    const footerTopY = a4H - 62;
+    const maxNonLastBottomY = footerTopY - 16; // Fill full Page 1 height down to bottom ornament/border
+    const twoBlankLinesGapPx = 48; // 2 empty lines vertical breathing room right above Terms & Conditions
+    const maxLastBottomY = footerTopY - twoBlankLinesGapPx;
+
+    const itemHeaderH = 32;
+    const itemRowH = 31;
+    const alumHeaderH = 36;
+    const alumRowH = 34;
+    const totalsCardH = 42 + summaryLines.length * 30;
+
+    const pagesPlan: QuotePageBlock[][] = [[]];
+    let curY = startY;
+    const startNewPage = () => {
+      pagesPlan.push([]);
+      curY = startY;
+    };
+    const curPage = () => pagesPlan[pagesPlan.length - 1];
+
+    if (itemEntries.length > 0) {
+      if (curY + itemHeaderH + itemRowH > maxNonLastBottomY) startNewPage();
+      curPage().push({ kind: 'ITEMS_HEADER' });
+      curY += itemHeaderH;
+      for (const item of itemEntries) {
+        if (curY + itemRowH > maxNonLastBottomY) {
+          startNewPage();
+          curPage().push({ kind: 'ITEMS_HEADER' });
+          curY += itemHeaderH;
+        }
+        curPage().push({ kind: 'ITEM_ROW', item });
+        curY += itemRowH;
+      }
+      curY += 12;
+    }
+
+    if (quoteRes.aluminiumRows.length > 0) {
+      if (curY + alumHeaderH + alumRowH > maxNonLastBottomY) startNewPage();
+      curPage().push({ kind: 'ALUM_HEADER' });
+      curY += alumHeaderH;
+      for (const row of quoteRes.aluminiumRows) {
+        if (curY + alumRowH > maxNonLastBottomY) {
+          startNewPage();
+          curPage().push({ kind: 'ALUM_HEADER' });
+          curY += alumHeaderH;
+        }
+        curPage().push({ kind: 'ALUM_ROW', row });
+        curY += alumRowH;
+      }
+      curY += 14;
+    }
+
+    // Reserve at least 2 empty lines above Terms & Conditions on final page
+    if (curY + totalsCardH > maxLastBottomY) {
+      startNewPage();
+    }
+    curPage().push({ kind: 'TOTALS_CARD' });
+
+    return {
+      itemEntries,
+      summaryLines,
+      pagesPlan,
+      startY,
+      itemHeaderH,
+      itemRowH,
+      alumHeaderH,
+      alumRowH,
+      totalsCardH,
+      customerStripY,
+      footerTopY,
+    };
+  };
 
   const drawTruncatedText = (
     ctx: CanvasRenderingContext2D,
@@ -1474,6 +1977,527 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
     });
   };
 
+  // Shared Multi-Page A4 Official Quotation Renderer (used by Live Quotation & History Download/Share/Print)
+  const renderQuotationDocumentCanvases = async (opts: {
+    snap: QuoteSnapshotParams;
+    quoteRes: QuotationResult;
+    title: string;
+    customerNameStr: string;
+    customerPhoneStr: string;
+    quoteRefStr: string;
+    dateStr: string;
+    bgUrl: string;
+    savedTotalsFallback?: {
+      alumTotal: number;
+      hardwareTotal: number;
+      glassTotal: number;
+      transportRent: number;
+      labourCost: number;
+      grandTotal: number;
+    };
+  }): Promise<{
+    canvas: HTMLCanvasElement;
+    pageCanvases: HTMLCanvasElement[];
+    title: string;
+  }> => {
+    const loadImg = loadExportImageSafe;
+    const width = 1100;
+    const a4PageHeight = 1556;
+    const cfg = opts.snap.layoutConfig;
+    const offsetPx = Math.max(
+      0,
+      Math.min(220, Math.round((cfg.topHeaderOffset ?? 0) * (1100 / 794)))
+    );
+    const rowGapPxCanvas = Math.round(
+      Math.max(0, Math.min(150, cfg.contentRowSpacing ?? 10)) * (1100 / 794)
+    );
+    const isDigitalExportHeader = (cfg.headerStyle || 'USE_PIC_HEADER') === 'DIGITAL_HEADER';
+    const keepProportionsExport = Boolean(cfg.keepFullLetterheadProportions);
+    const fitStyleExport = keepProportionsExport ? 'FIT' : cfg.backgroundFitStyle || 'FILL';
+    const rawBrightness = cfg.letterheadBrightness ?? 1.15;
+    const rawOpacity = Math.max(0, Math.min(1, cfg.letterheadOpacity ?? 1));
+    const darknessAlpha = Math.max(0, Math.min(0.85, (cfg.backgroundDarkness ?? 0) / 100));
+
+    const headerTopY = 18 + offsetPx;
+    const headerBottomY = 142 + offsetPx;
+    const footerTopY = a4PageHeight - 62;
+
+    const logoImg = await loadImg(activeShopLogoUrl);
+    let bgImg: HTMLImageElement | null = null;
+    if (cfg.showLetterheadBackground && opts.bgUrl) {
+      bgImg = await loadImg(opts.bgUrl);
+      if (!bgImg && opts.bgUrl !== bossLetterheadCleanImg) {
+        bgImg = await loadImg(bossLetterheadCleanImg);
+      }
+    }
+
+    const rawBgIsLight = bgImg
+      ? detectImageSurfaceIsLight(bgImg, rawOpacity, rawBrightness, darknessAlpha)
+      : false;
+    const isLightCanvasPaper = Boolean(bgImg && rawBgIsLight);
+    const customerStripY =
+      (isDigitalExportHeader || !bgImg ? headerBottomY : 24 + offsetPx) + rowGapPxCanvas;
+
+    const {
+      summaryLines,
+      pagesPlan,
+      startY,
+      itemHeaderH,
+      itemRowH,
+      alumHeaderH,
+      alumRowH,
+      totalsCardH,
+    } = buildQuotationLayoutPlan(Boolean(bgImg), opts.snap, opts.quoteRes, opts.savedTotalsFallback);
+
+    const totalPages = pagesPlan.length;
+    const pageCanvases: HTMLCanvasElement[] = [];
+
+    const tX = 36;
+    const tW = width - 72; // 1028px
+    const colWidths = [452, 102, 122, 166, 186];
+    const colX = [
+      tX,
+      tX + colWidths[0],
+      tX + colWidths[0] + colWidths[1],
+      tX + colWidths[0] + colWidths[1] + colWidths[2],
+      tX + colWidths[0] + colWidths[1] + colWidths[2] + colWidths[3],
+      tX + tW,
+    ];
+    const rowBorderColor = isLightCanvasPaper
+      ? 'rgba(17, 24, 39, 0.22)'
+      : 'rgba(212, 175, 55, 0.28)';
+
+    for (let pIdx = 0; pIdx < totalPages; pIdx++) {
+      const pgCanvas = document.createElement('canvas');
+      pgCanvas.width = width;
+      pgCanvas.height = a4PageHeight;
+      const pCtx = pgCanvas.getContext('2d');
+      if (!pCtx) continue;
+
+      const pageNum = pIdx + 1;
+      pCtx.fillStyle = isLightCanvasPaper ? '#FFFFFF' : bgImg ? '#0A0F1C' : '#0B132B';
+      pCtx.fillRect(0, 0, width, a4PageHeight);
+
+      if (bgImg) {
+        pCtx.save();
+        pCtx.globalAlpha = rawOpacity;
+        try {
+          pCtx.filter = `brightness(${Math.round(rawBrightness * 100)}%)`;
+        } catch {}
+        drawBackgroundImageWithFit(
+          pCtx,
+          bgImg,
+          width,
+          a4PageHeight,
+          keepProportionsExport,
+          fitStyleExport
+        );
+        pCtx.restore();
+      }
+
+      if (darknessAlpha > 0) {
+        pCtx.save();
+        pCtx.fillStyle = `rgba(2, 3, 6, ${darknessAlpha})`;
+        pCtx.fillRect(0, 0, width, a4PageHeight);
+        pCtx.restore();
+      }
+
+      if (!bgImg) {
+        pCtx.fillStyle = '#0B101A';
+        pCtx.fillRect(18, headerTopY, width - 36, headerBottomY - headerTopY);
+      }
+
+      pCtx.strokeStyle = isLightCanvasPaper ? '#D4AF37' : '#F5B738';
+      pCtx.lineWidth = 3;
+      pCtx.strokeRect(16, 16, width - 32, a4PageHeight - 32);
+
+      if (isDigitalExportHeader || !bgImg) {
+        if (logoImg) {
+          const bx = 38;
+          const by = 32 + offsetPx;
+          const bs = 84;
+          const cx = bx + bs / 2;
+          const cy = by + bs / 2;
+          const radius = bs / 2;
+          const drawBadgePath = () => {
+            pCtx.beginPath();
+            pCtx.arc(cx, cy, radius, 0, Math.PI * 2);
+            pCtx.closePath();
+          };
+          pCtx.save();
+          drawBadgePath();
+          pCtx.fillStyle = '#0C0F14';
+          pCtx.fill();
+          pCtx.clip();
+          const iw = logoImg.naturalWidth || logoImg.width || bs;
+          const ih = logoImg.naturalHeight || logoImg.height || bs;
+          const scale = Math.max(bs / iw, bs / ih);
+          const dw = iw * scale;
+          const dh = ih * scale;
+          pCtx.drawImage(logoImg, cx - dw / 2, cy - dh / 2, dw, dh);
+          pCtx.restore();
+          pCtx.strokeStyle = '#F5B738';
+          pCtx.lineWidth = 3;
+          drawBadgePath();
+          pCtx.stroke();
+        }
+
+        pCtx.fillStyle = isLightCanvasPaper ? '#92400E' : '#F5B738';
+        pCtx.font = 'bold 25px sans-serif';
+        drawTruncatedText(pCtx, companyName || 'BOSS ALUMINIUM & GLASS', 138, 60 + offsetPx, 470);
+        pCtx.fillStyle = isLightCanvasPaper ? '#78350F' : '#FDE68A';
+        pCtx.font = '600 13.5px sans-serif';
+        drawTruncatedText(pCtx, companyTagline || 'STRONGER · SMARTER · BETTER', 138, 86 + offsetPx, 470);
+        pCtx.fillStyle = isLightCanvasPaper ? '#334155' : '#CBD5E1';
+        pCtx.font = '12.5px sans-serif';
+        drawTruncatedText(
+          pCtx,
+          `Phone: ${companyPhone} · ${companyAddress}${companyNtn?.trim() ? ` · NTN: ${companyNtn.trim()}` : ''}`,
+          138,
+          112 + offsetPx,
+          470
+        );
+
+        pCtx.fillStyle = isLightCanvasPaper ? '#92400E' : '#F5B738';
+        pCtx.font = 'bold 17px monospace';
+        drawTruncatedText(pCtx, opts.title, width - 40, 56 + offsetPx, 435, 'right');
+
+        pCtx.fillStyle = isLightCanvasPaper ? '#78350F' : '#FDE68A';
+        pCtx.font = 'bold 12.5px monospace';
+        drawTruncatedText(
+          pCtx,
+          `${opts.quoteRefStr} · Page ${pageNum} of ${totalPages}`,
+          width - 40,
+          82 + offsetPx,
+          435,
+          'right'
+        );
+
+        pCtx.fillStyle = isLightCanvasPaper ? '#1F2937' : '#E2E8F0';
+        pCtx.font = '12.5px monospace';
+        drawTruncatedText(
+          pCtx,
+          `Date: ${opts.dateStr}${rateListEffectiveDate ? ` · Rates W.E.F: ${rateListEffectiveDate}` : ''}`,
+          width - 40,
+          108 + offsetPx,
+          435,
+          'right'
+        );
+
+        pCtx.strokeStyle = isLightCanvasPaper ? 'rgba(180, 130, 20, 0.65)' : '#F5B738';
+        pCtx.lineWidth = 2;
+        pCtx.beginPath();
+        pCtx.moveTo(36, headerBottomY);
+        pCtx.lineTo(width - 36, headerBottomY);
+        pCtx.stroke();
+      }
+
+      // 100% Transparent Customer & Spec Summary Strip
+      pCtx.strokeStyle = isLightCanvasPaper
+        ? 'rgba(180, 130, 20, 0.4)'
+        : 'rgba(212, 175, 55, 0.35)';
+      pCtx.lineWidth = 1;
+      pCtx.strokeRect(36, customerStripY, width - 72, 38);
+
+      pCtx.fillStyle = isLightCanvasPaper ? '#111827' : '#E2E8F0';
+      pCtx.font = '600 13px sans-serif';
+      drawTruncatedText(
+        pCtx,
+        `Customer: ${opts.customerNameStr || 'Valued Client'}${
+          opts.customerPhoneStr ? ` (${opts.customerPhoneStr})` : ''
+        }`,
+        50,
+        customerStripY + 24,
+        470,
+        'left'
+      );
+      pCtx.fillStyle = isLightCanvasPaper ? '#92400E' : '#FDE68A';
+      pCtx.font = 'bold 12.5px monospace';
+      drawTruncatedText(
+        pCtx,
+        `Color: ${normalizeOfficialColor(opts.snap.ctxColor)} · Gauge: ${formatGaugeLabel(
+          opts.snap.ctxGauge
+        )} · Frame: ${opts.snap.ctxFrameType}`,
+        width - 50,
+        customerStripY + 24,
+        500,
+        'right'
+      );
+
+      // Footer
+      pCtx.strokeStyle = isLightCanvasPaper
+        ? 'rgba(180, 130, 20, 0.45)'
+        : 'rgba(245, 183, 56, 0.45)';
+      pCtx.lineWidth = 1.25;
+      pCtx.beginPath();
+      pCtx.moveTo(36, footerTopY);
+      pCtx.lineTo(width - 36, footerTopY);
+      pCtx.stroke();
+
+      if (pageNum === totalPages) {
+        pCtx.fillStyle = isLightCanvasPaper ? '#334155' : '#CBD5E1';
+        pCtx.font = '12px sans-serif';
+        drawTruncatedText(
+          pCtx,
+          `Terms & Conditions: ${cfg.quotationFooterTerms || ''}`,
+          40,
+          a4PageHeight - 36,
+          width - 310,
+          'left'
+        );
+        pCtx.fillStyle = isLightCanvasPaper ? '#92400E' : '#FDE68A';
+        pCtx.font = 'bold 12px sans-serif';
+        drawTruncatedText(
+          pCtx,
+          cfg.quotationSignatureLabel || 'Authorized Signature',
+          width - 40,
+          a4PageHeight - 36,
+          250,
+          'right'
+        );
+      } else {
+        pCtx.fillStyle = isLightCanvasPaper ? '#334155' : '#CBD5E1';
+        pCtx.font = '12px sans-serif';
+        drawTruncatedText(
+          pCtx,
+          `Continued on Page ${pageNum + 1} of ${totalPages}...`,
+          40,
+          a4PageHeight - 36,
+          620,
+          'left'
+        );
+        pCtx.fillStyle = isLightCanvasPaper ? '#92400E' : '#F5B738';
+        pCtx.font = 'bold 12px monospace';
+        drawTruncatedText(
+          pCtx,
+          `Page ${pageNum} of ${totalPages}`,
+          width - 40,
+          a4PageHeight - 36,
+          200,
+          'right'
+        );
+      }
+
+      let y = startY;
+      const blocks = pagesPlan[pIdx];
+      for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+        const blk = blocks[bIdx];
+        if (blk.kind === 'ITEMS_HEADER') {
+          pCtx.strokeStyle = isLightCanvasPaper
+            ? 'rgba(180, 130, 20, 0.45)'
+            : 'rgba(245, 183, 56, 0.5)';
+          pCtx.lineWidth = 1;
+          pCtx.strokeRect(tX, y, tW, itemHeaderH);
+          pCtx.fillStyle = isLightCanvasPaper ? '#92400E' : '#F5B738';
+          pCtx.font = 'bold 13px sans-serif';
+          drawTruncatedText(
+            pCtx,
+            `PROJECT ITEMS & MEASUREMENTS (${opts.quoteRes.totalUnits} Units)`,
+            tX + 12,
+            y + 21,
+            640,
+            'left'
+          );
+          pCtx.font = 'bold 12px monospace';
+          drawTruncatedText(pCtx, 'SPECIFICATIONS & QTY', width - 50, y + 21, 320, 'right');
+          y += itemHeaderH;
+        } else if (blk.kind === 'ITEM_ROW') {
+          pCtx.strokeStyle = rowBorderColor;
+          pCtx.lineWidth = 1;
+          pCtx.strokeRect(tX, y, tW, itemRowH);
+          pCtx.fillStyle = isLightCanvasPaper ? '#111827' : '#F8FAFC';
+          pCtx.font = '600 13px sans-serif';
+          drawTruncatedText(pCtx, blk.item.col1, tX + 12, y + 20, 350, 'left');
+          pCtx.fillStyle = isLightCanvasPaper ? '#92400E' : '#FDE68A';
+          pCtx.font = '12.5px monospace';
+          drawTruncatedText(pCtx, blk.item.col2, tX + 380, y + 20, 460, 'left');
+          pCtx.fillStyle = isLightCanvasPaper ? '#047857' : '#34D399';
+          pCtx.font = 'bold 12.5px monospace';
+          drawTruncatedText(pCtx, blk.item.col3, width - 50, y + 20, 150, 'right');
+          y += itemRowH;
+          const nextKind = blocks[bIdx + 1]?.kind;
+          if (nextKind && nextKind !== 'ITEM_ROW') y += 12;
+        } else if (blk.kind === 'ALUM_HEADER') {
+          pCtx.strokeStyle = isLightCanvasPaper
+            ? 'rgba(17, 24, 39, 0.3)'
+            : 'rgba(212, 175, 55, 0.48)';
+          pCtx.lineWidth = 1;
+          pCtx.strokeRect(tX, y, tW, alumHeaderH);
+          for (let c = 1; c <= 4; c++) {
+            pCtx.beginPath();
+            pCtx.moveTo(colX[c], y);
+            pCtx.lineTo(colX[c], y + alumHeaderH);
+            pCtx.stroke();
+          }
+          pCtx.fillStyle = isLightCanvasPaper ? '#92400E' : '#FDE68A';
+          pCtx.font = 'bold 13px sans-serif';
+          drawTruncatedText(pCtx, 'Section / Item', colX[0] + 14, y + 23, colWidths[0] - 24, 'left');
+          drawTruncatedText(
+            pCtx,
+            'Bars',
+            colX[1] + colWidths[1] / 2,
+            y + 23,
+            colWidths[1] - 12,
+            'center'
+          );
+          drawTruncatedText(
+            pCtx,
+            'Feet',
+            colX[2] + colWidths[2] / 2,
+            y + 23,
+            colWidths[2] - 12,
+            'center'
+          );
+          drawTruncatedText(pCtx, 'Rate/ft', colX[4] - 14, y + 23, colWidths[3] - 20, 'right');
+          drawTruncatedText(pCtx, 'Amount', colX[5] - 14, y + 23, colWidths[4] - 20, 'right');
+          y += alumHeaderH;
+        } else if (blk.kind === 'ALUM_ROW') {
+          const r = blk.row;
+          pCtx.strokeStyle = rowBorderColor;
+          pCtx.lineWidth = 1;
+          pCtx.strokeRect(tX, y, tW, alumRowH);
+          for (let c = 1; c <= 4; c++) {
+            pCtx.beginPath();
+            pCtx.moveTo(colX[c], y);
+            pCtx.lineTo(colX[c], y + alumRowH);
+            pCtx.stroke();
+          }
+          pCtx.fillStyle = isLightCanvasPaper ? '#111827' : '#FFFFFF';
+          pCtx.font = '600 13.5px sans-serif';
+          drawTruncatedText(
+            pCtx,
+            `${resolveSectionLabel(r.section)} (${formatGaugeLabel(r.gauge)})`,
+            colX[0] + 14,
+            y + 22,
+            colWidths[0] - 24,
+            'left'
+          );
+          pCtx.fillStyle = isLightCanvasPaper ? '#1F2937' : '#E2E8F0';
+          pCtx.font = '13.5px monospace';
+          drawTruncatedText(
+            pCtx,
+            String(r.bars),
+            colX[1] + colWidths[1] / 2,
+            y + 22,
+            colWidths[1] - 12,
+            'center'
+          );
+          drawTruncatedText(
+            pCtx,
+            String(r.totalFt),
+            colX[2] + colWidths[2] / 2,
+            y + 22,
+            colWidths[2] - 12,
+            'center'
+          );
+          drawTruncatedText(
+            pCtx,
+            `Rs ${Math.round(r.ratePerFt).toLocaleString()}`,
+            colX[4] - 14,
+            y + 22,
+            colWidths[3] - 20,
+            'right'
+          );
+          pCtx.fillStyle = isLightCanvasPaper ? '#92400E' : '#F5B738';
+          pCtx.font = 'bold 14px monospace';
+          drawTruncatedText(
+            pCtx,
+            `Rs ${Math.round(r.cost).toLocaleString()}`,
+            colX[5] - 14,
+            y + 22,
+            colWidths[4] - 20,
+            'right'
+          );
+          y += alumRowH;
+          const nextKind = blocks[bIdx + 1]?.kind;
+          if (nextKind && nextKind !== 'ALUM_ROW') y += 14;
+        } else if (blk.kind === 'TOTALS_CARD') {
+          pCtx.strokeStyle = isLightCanvasPaper
+            ? 'rgba(180, 130, 20, 0.45)'
+            : 'rgba(212, 175, 55, 0.45)';
+          pCtx.lineWidth = 1.25;
+          pCtx.strokeRect(tX, y, tW, totalsCardH);
+
+          let ty = y + 26;
+          summaryLines.forEach((sl) => {
+            if (sl.tone === 'grand') {
+              pCtx.strokeStyle = isLightCanvasPaper
+                ? 'rgba(180, 130, 20, 0.65)'
+                : 'rgba(245, 183, 56, 0.65)';
+              pCtx.lineWidth = 1.5;
+              pCtx.beginPath();
+              pCtx.moveTo(tX + 16, ty - 15);
+              pCtx.lineTo(tX + tW - 16, ty - 15);
+              pCtx.stroke();
+              ty += 5;
+              pCtx.fillStyle = isLightCanvasPaper ? '#92400E' : '#F5B738';
+              pCtx.font = 'bold 18px monospace';
+              drawTruncatedText(pCtx, sl.label, tX + 18, ty, 620, 'left');
+              drawTruncatedText(pCtx, sl.value, tX + tW - 18, ty, 320, 'right');
+            } else {
+              pCtx.fillStyle =
+                sl.tone === 'green'
+                  ? isLightCanvasPaper
+                    ? '#047857'
+                    : '#34D399'
+                  : sl.tone === 'amber'
+                  ? isLightCanvasPaper
+                    ? '#92400E'
+                    : '#FCD34D'
+                  : isLightCanvasPaper
+                  ? '#1F2937'
+                  : '#CBD5E1';
+              pCtx.font = sl.tone === 'amber' ? 'bold 13.5px monospace' : '13.5px monospace';
+              drawTruncatedText(pCtx, sl.label, tX + 18, ty, 660, 'left');
+
+              pCtx.fillStyle =
+                sl.tone === 'green'
+                  ? isLightCanvasPaper
+                    ? '#047857'
+                    : '#34D399'
+                  : sl.tone === 'amber'
+                  ? isLightCanvasPaper
+                    ? '#92400E'
+                    : '#F5B738'
+                  : isLightCanvasPaper
+                  ? '#111827'
+                  : '#FFFFFF';
+              pCtx.font = 'bold 14px monospace';
+              drawTruncatedText(pCtx, sl.value, tX + tW - 18, ty, 280, 'right');
+            }
+            ty += 30;
+          });
+          y += totalsCardH;
+        }
+      }
+
+      pageCanvases.push(pgCanvas);
+    }
+
+    const stitchMulti = (pages: HTMLCanvasElement[]): HTMLCanvasElement => {
+      if (pages.length === 1) return pages[0];
+      const gap = 24;
+      const totalH = pages.reduce((sum, c) => sum + c.height, 0) + gap * (pages.length - 1);
+      const composite = document.createElement('canvas');
+      composite.width = width;
+      composite.height = totalH;
+      const cCtx = composite.getContext('2d');
+      if (cCtx) {
+        cCtx.fillStyle = '#05070B';
+        cCtx.fillRect(0, 0, width, totalH);
+        let offsetY = 0;
+        for (const pg of pages) {
+          cCtx.drawImage(pg, 0, offsetY);
+          offsetY += pg.height + gap;
+        }
+      }
+      return composite;
+    };
+
+    const canvas = stitchMulti(pageCanvases);
+    return { canvas, pageCanvases, title: opts.title };
+  };
+
   // High-Resolution A4 Multi-Page Canvas Builder for Quotation & All Charts (used for PNG, PDF & Print)
   const buildChartExportCanvas = async (
     chartType: 'CUTTING' | 'LENGTH' | 'GLASS' | 'QUOTATION'
@@ -1482,12 +2506,44 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
     pageCanvases: HTMLCanvasElement[];
     title: string;
   } | null> => {
+    if (chartType === 'QUOTATION') {
+      return renderQuotationDocumentCanvases({
+        snap: liveQuoteSnapshot,
+        quoteRes: activeQuote,
+        title: 'OFFICIAL QUOTATION',
+        customerNameStr: customerName || 'Valued Client',
+        customerPhoneStr: customerPhone,
+        quoteRefStr: quoteRefNumber,
+        dateStr: new Date().toLocaleDateString('en-GB'),
+        bgUrl: safeLetterheadBgUrl,
+      });
+    }
+
     const loadImg = loadExportImageSafe;
     const width = 1100;
     const a4PageHeight = 1556; // Exact 210:297 A4 Portrait aspect ratio (1100 * 297 / 210)
-    const headerBottomY = 142;
-    const footerTopY = a4PageHeight - 76;
-    const maxContentBottomY = a4PageHeight - 92;
+    const offsetPx = Math.max(
+      0,
+      Math.min(220, Math.round((layoutConfig.topHeaderOffset ?? 0) * (1100 / 794)))
+    );
+    const rowGapPxCanvas = Math.round(
+      Math.max(0, Math.min(150, layoutConfig.contentRowSpacing ?? 10)) * (1100 / 794)
+    );
+    const isDigitalExportHeader =
+      (layoutConfig.headerStyle || 'USE_PIC_HEADER') === 'DIGITAL_HEADER';
+    const keepProportionsExport = Boolean(layoutConfig.keepFullLetterheadProportions);
+    const fitStyleExport = keepProportionsExport ? 'FIT' : (layoutConfig.backgroundFitStyle || 'FILL');
+    const rawBrightness = layoutConfig.letterheadBrightness ?? 1.15;
+    const rawOpacity = Math.max(0, Math.min(1, layoutConfig.letterheadOpacity ?? 1));
+    const darknessAlpha = Math.max(
+      0,
+      Math.min(0.85, (layoutConfig.backgroundDarkness ?? 0) / 100)
+    );
+
+    const headerTopY = 18 + offsetPx;
+    const headerBottomY = 142 + offsetPx;
+    const footerTopY = a4PageHeight - 62;
+    const maxContentBottomY = footerTopY - 16;
 
     const logoImg = await loadImg(activeShopLogoUrl);
     let bgImg: HTMLImageElement | null = null;
@@ -1498,208 +2554,210 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
       }
     }
 
+    const rawBgIsLight = bgImg ? detectImageSurfaceIsLight(bgImg, rawOpacity, rawBrightness, darknessAlpha) : false;
+    const isLightCanvasPaper = Boolean(bgImg && rawBgIsLight);
+    const customerStripY = (isDigitalExportHeader || !bgImg ? headerBottomY : 24 + offsetPx) + rowGapPxCanvas;
+
     const renderA4PageShell = (
       ctx: CanvasRenderingContext2D,
       pageNum: number,
       totalPages: number,
       docTitle: string
     ) => {
-      // Base deep royal navy letterhead background fill
-      ctx.fillStyle = '#0B132B';
+      // Base canvas fill (white when light letterhead is active; only dark navy when no picture background)
+      ctx.fillStyle = isLightCanvasPaper ? '#FFFFFF' : bgImg ? '#0A0F1C' : '#0B132B';
       ctx.fillRect(0, 0, width, a4PageHeight);
 
-      // Full luxury royal letterhead frame with brightness filter and opacity
+      // Full luxury royal letterhead frame with Fit/Crop/Fill & Proportions support
       if (bgImg) {
         ctx.save();
-        const rawBrightness = layoutConfig.letterheadBrightness ?? 1.15;
-        const rawOpacity = Math.max(0, Math.min(1, layoutConfig.letterheadOpacity ?? 1));
         ctx.globalAlpha = rawOpacity;
         try {
           ctx.filter = `brightness(${Math.round(rawBrightness * 100)}%)`;
         } catch {}
-        ctx.drawImage(bgImg, 0, 0, width, a4PageHeight);
+        drawBackgroundImageWithFit(ctx, bgImg, width, a4PageHeight, keepProportionsExport, fitStyleExport);
         ctx.restore();
       }
 
-      // Solid opaque top letterhead band so header text is 100% crisp and never overlapped by watermark/crest
-      ctx.fillStyle = '#0B101A';
-      ctx.fillRect(18, 18, width - 36, headerBottomY - 18);
+      // Universal Background Darkness / Contrast Overlay (works in both Digital & Picture modes)
+      if (darknessAlpha > 0) {
+        ctx.save();
+        ctx.fillStyle = `rgba(2, 3, 6, ${darknessAlpha})`;
+        ctx.fillRect(0, 0, width, a4PageHeight);
+        ctx.restore();
+      }
+
+      // Header band stays 100% transparent whenever picture background is active
+      if (!bgImg) {
+        ctx.fillStyle = '#0B101A';
+        ctx.fillRect(18, headerTopY, width - 36, headerBottomY - headerTopY);
+      }
 
       // Outer Gold A4 Border
-      ctx.strokeStyle = '#F5B738';
-      ctx.lineWidth = 4;
+      ctx.strokeStyle = isLightCanvasPaper ? '#D4AF37' : '#F5B738';
+      ctx.lineWidth = 3;
       ctx.strokeRect(16, 16, width - 32, a4PageHeight - 32);
 
-      // Left Shop Logo Badge (strictly circular)
-      if (logoImg) {
-        const bx = 38;
-        const by = 32;
-        const bs = 84;
-        const cx = bx + bs / 2;
-        const cy = by + bs / 2;
-        const radius = bs / 2;
-        const drawBadgePath = () => {
-          ctx.beginPath();
-          ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-          ctx.closePath();
-        };
-        ctx.save();
-        drawBadgePath();
-        ctx.fillStyle = '#0C0F14';
-        ctx.fill();
-        ctx.clip();
-        const iw = logoImg.naturalWidth || logoImg.width || bs;
-        const ih = logoImg.naturalHeight || logoImg.height || bs;
-        const scale = Math.max(bs / iw, bs / ih);
-        const dw = iw * scale;
-        const dh = ih * scale;
-        ctx.drawImage(logoImg, cx - dw / 2, cy - dh / 2, dw, dh);
-        ctx.restore();
-        ctx.strokeStyle = '#F5B738';
-        ctx.lineWidth = 3;
-        drawBadgePath();
+      if (isDigitalExportHeader || !bgImg) {
+        if (logoImg) {
+          const bx = 38;
+          const by = 32 + offsetPx;
+          const bs = 84;
+          const cx = bx + bs / 2;
+          const cy = by + bs / 2;
+          const radius = bs / 2;
+          const drawBadgePath = () => {
+            ctx.beginPath();
+            ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+            ctx.closePath();
+          };
+          ctx.save();
+          drawBadgePath();
+          ctx.fillStyle = '#0C0F14';
+          ctx.fill();
+          ctx.clip();
+          const iw = logoImg.naturalWidth || logoImg.width || bs;
+          const ih = logoImg.naturalHeight || logoImg.height || bs;
+          const scale = Math.max(bs / iw, bs / ih);
+          const dw = iw * scale;
+          const dh = ih * scale;
+          ctx.drawImage(logoImg, cx - dw / 2, cy - dh / 2, dw, dh);
+          ctx.restore();
+          ctx.strokeStyle = '#F5B738';
+          ctx.lineWidth = 3;
+          drawBadgePath();
+          ctx.stroke();
+        }
+
+        ctx.fillStyle = isLightCanvasPaper ? '#92400E' : '#F5B738';
+        ctx.font = 'bold 25px sans-serif';
+        drawTruncatedText(ctx, companyName || 'BOSS ALUMINIUM & GLASS', 138, 60 + offsetPx, 470);
+        ctx.fillStyle = isLightCanvasPaper ? '#78350F' : '#FDE68A';
+        ctx.font = '600 13.5px sans-serif';
+        drawTruncatedText(ctx, companyTagline || 'STRONGER · SMARTER · BETTER', 138, 86 + offsetPx, 470);
+        ctx.fillStyle = isLightCanvasPaper ? '#334155' : '#CBD5E1';
+        ctx.font = '12.5px sans-serif';
+        drawTruncatedText(
+          ctx,
+          `Phone: ${companyPhone} · ${companyAddress}${companyNtn?.trim() ? ` · NTN: ${companyNtn.trim()}` : ''}`,
+          138,
+          112 + offsetPx,
+          470
+        );
+
+        ctx.fillStyle = isLightCanvasPaper ? '#92400E' : '#F5B738';
+        ctx.font = 'bold 17px monospace';
+        drawTruncatedText(ctx, `${docTitle}`, width - 40, 56 + offsetPx, 435, 'right');
+
+        ctx.fillStyle = isLightCanvasPaper ? '#78350F' : '#FDE68A';
+        ctx.font = 'bold 12.5px monospace';
+        drawTruncatedText(
+          ctx,
+          `${quoteRefNumber} · Page ${pageNum} of ${totalPages}`,
+          width - 40,
+          82 + offsetPx,
+          435,
+          'right'
+        );
+
+        ctx.fillStyle = isLightCanvasPaper ? '#1F2937' : '#E2E8F0';
+        ctx.font = '12.5px monospace';
+        drawTruncatedText(
+          ctx,
+          `Date: ${new Date().toLocaleDateString('en-GB')}${
+            rateListEffectiveDate ? ` · Rates W.E.F: ${rateListEffectiveDate}` : ''
+          }`,
+          width - 40,
+          108 + offsetPx,
+          435,
+          'right'
+        );
+
+        ctx.strokeStyle = isLightCanvasPaper ? 'rgba(180, 130, 20, 0.65)' : '#F5B738';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(36, headerBottomY);
+        ctx.lineTo(width - 36, headerBottomY);
         ctx.stroke();
       }
 
-      // Left Column Company Info (strictly bounded to x=138..610)
-      ctx.fillStyle = '#F5B738';
-      ctx.font = 'bold 25px sans-serif';
-      drawTruncatedText(ctx, companyName || 'BOSS ALUMINIUM & GLASS', 138, 60, 470);
-      ctx.fillStyle = '#FDE68A';
-      ctx.font = '600 13.5px sans-serif';
-      drawTruncatedText(ctx, companyTagline || 'STRONGER · SMARTER · BETTER', 138, 86, 470);
-      ctx.fillStyle = '#CBD5E1';
-      ctx.font = '12.5px sans-serif';
-      drawTruncatedText(
-        ctx,
-        `Phone: ${companyPhone} · ${companyAddress}${companyNtn?.trim() ? ` · NTN: ${companyNtn.trim()}` : ''}`,
-        138,
-        112,
-        470
-      );
-
-      // Right Column Quotation Header & Meta (strictly bounded to x=620..1060, no overlap)
-      ctx.fillStyle = '#F5B738';
-      ctx.font = 'bold 17px monospace';
-      drawTruncatedText(ctx, `${docTitle}`, width - 40, 56, 435, 'right');
-
-      ctx.fillStyle = '#FDE68A';
-      ctx.font = 'bold 12.5px monospace';
-      drawTruncatedText(
-        ctx,
-        `${quoteRefNumber} · Page ${pageNum} of ${totalPages}`,
-        width - 40,
-        80,
-        435,
-        'right'
-      );
-
-      ctx.fillStyle = '#E2E8F0';
-      ctx.font = '12.5px monospace';
-      drawTruncatedText(
-        ctx,
-        `Date: ${new Date().toLocaleDateString('en-GB')}${
-          rateListEffectiveDate ? ` · Rates W.E.F: ${rateListEffectiveDate}` : ''
-        }`,
-        width - 40,
-        102,
-        435,
-        'right'
-      );
-      drawTruncatedText(
-        ctx,
-        `Customer: ${customerName || 'Valued Client'}${customerPhone ? ` (${customerPhone})` : ''}`,
-        width - 40,
-        124,
-        435,
-        'right'
-      );
-
-      // Header bottom divider
-      ctx.strokeStyle = '#F5B738';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(36, headerBottomY);
-      ctx.lineTo(width - 36, headerBottomY);
-      ctx.stroke();
-
-      // Customer & Spec Summary Strip on every page (y=152..190)
-      ctx.fillStyle = '#111622';
-      ctx.fillRect(36, 152, width - 72, 38);
-      ctx.strokeStyle = 'rgba(100, 116, 139, 0.7)';
+      // 100% Transparent Customer & Spec Summary Strip on every page (border only)
+      ctx.strokeStyle = isLightCanvasPaper
+        ? 'rgba(180, 130, 20, 0.4)'
+        : 'rgba(212, 175, 55, 0.35)';
       ctx.lineWidth = 1;
-      ctx.strokeRect(36, 152, width - 72, 38);
+      ctx.strokeRect(36, customerStripY, width - 72, 38);
 
-      ctx.fillStyle = '#E2E8F0';
-      ctx.font = '13px sans-serif';
+      ctx.fillStyle = isLightCanvasPaper ? '#111827' : '#E2E8F0';
+      ctx.font = '600 13px sans-serif';
       drawTruncatedText(
         ctx,
         `Customer: ${customerName || 'Valued Client'}${customerPhone ? ` (${customerPhone})` : ''}`,
         50,
-        176,
+        customerStripY + 24,
         470,
         'left'
       );
-      ctx.fillStyle = '#FDE68A';
+      ctx.fillStyle = isLightCanvasPaper ? '#92400E' : '#FDE68A';
       ctx.font = 'bold 12.5px monospace';
       drawTruncatedText(
         ctx,
         `Color: ${normalizeOfficialColor(ctxColor)} · Gauge: ${formatGaugeLabel(ctxGauge)} · Frame: ${ctxFrameType}`,
         width - 50,
-        176,
+        customerStripY + 24,
         500,
         'right'
       );
 
-      // Footer Bar
-      ctx.fillStyle = '#0B101A';
-      ctx.fillRect(18, footerTopY, width - 36, a4PageHeight - 18 - footerTopY);
-      ctx.strokeStyle = 'rgba(245, 183, 56, 0.45)';
-      ctx.lineWidth = 1.5;
+      // Transparent Footer Bar with adaptive crisp text
+      ctx.strokeStyle = isLightCanvasPaper
+        ? 'rgba(180, 130, 20, 0.45)'
+        : 'rgba(245, 183, 56, 0.45)';
+      ctx.lineWidth = 1.25;
       ctx.beginPath();
       ctx.moveTo(36, footerTopY);
       ctx.lineTo(width - 36, footerTopY);
       ctx.stroke();
 
       if (pageNum === totalPages) {
-        ctx.fillStyle = '#94A3B8';
+        ctx.fillStyle = isLightCanvasPaper ? '#334155' : '#CBD5E1';
         ctx.font = '12px sans-serif';
         drawTruncatedText(
           ctx,
           `Terms & Conditions: ${layoutConfig.quotationFooterTerms || ''}`,
           40,
-          a4PageHeight - 40,
+          a4PageHeight - 36,
           width - 310,
           'left'
         );
-        ctx.fillStyle = '#FDE68A';
+        ctx.fillStyle = isLightCanvasPaper ? '#92400E' : '#FDE68A';
         ctx.font = 'bold 12px sans-serif';
         drawTruncatedText(
           ctx,
           layoutConfig.quotationSignatureLabel || 'Authorized Signature',
           width - 40,
-          a4PageHeight - 40,
+          a4PageHeight - 36,
           250,
           'right'
         );
       } else {
-        ctx.fillStyle = '#94A3B8';
+        ctx.fillStyle = isLightCanvasPaper ? '#334155' : '#CBD5E1';
         ctx.font = '12px sans-serif';
         drawTruncatedText(
           ctx,
           `Continued on Page ${pageNum + 1} of ${totalPages}...`,
           40,
-          a4PageHeight - 40,
+          a4PageHeight - 36,
           620,
           'left'
         );
-        ctx.fillStyle = '#F5B738';
+        ctx.fillStyle = isLightCanvasPaper ? '#92400E' : '#F5B738';
         ctx.font = 'bold 12px monospace';
         drawTruncatedText(
           ctx,
           `Page ${pageNum} of ${totalPages}`,
           width - 40,
-          a4PageHeight - 40,
+          a4PageHeight - 36,
           200,
           'right'
         );
@@ -1725,392 +2783,6 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
       }
       return composite;
     };
-
-    if (chartType === 'QUOTATION') {
-      const title = 'OFFICIAL QUOTATION';
-
-      // Build structured Project Item entries
-      const itemEntries: { col1: string; col2: string; col3: string }[] = [];
-      windows.forEach((w, idx) => {
-        itemEntries.push({
-          col1: `Window #${idx + 1} (${w.panelCount || 2}-Panel ${w.frameType})`,
-          col2: `${formatDim(w.width, measurementUnit)} × ${formatDim(w.height, measurementUnit)} · ${formatGaugeLabel(w.sectionGauge)}`,
-          col3: `Qty: ${w.qty || 1}`,
-        });
-      });
-      dgWindows.forEach((w, idx) => {
-        itemEntries.push({
-          col1: `DG Window #${idx + 1} (${w.panelCount || 2}-Panel ${w.frameType})`,
-          col2: `${formatDim(w.width, measurementUnit)} × ${formatDim(w.height, measurementUnit)} · ${formatGaugeLabel(w.sectionGauge)}`,
-          col3: `Qty: ${w.qty || 1}`,
-        });
-      });
-      doors.forEach((d, idx) => {
-        itemEntries.push({
-          col1: `Door #${idx + 1} (${d.outer})`,
-          col2: `${formatDim(d.width, measurementUnit)} × ${formatDim(d.height, measurementUnit)} · ${formatGaugeLabel(d.sectionGauge)}`,
-          col3: `Qty: ${d.qty || 1}`,
-        });
-      });
-      fixframes.forEach((f, idx) => {
-        itemEntries.push({
-          col1: `Fix Frame #${idx + 1} (${f.outer})`,
-          col2: `${formatDim(f.width, measurementUnit)} × ${formatDim(f.height, measurementUnit)} · ${formatGaugeLabel(f.sectionGauge)}`,
-          col3: `Qty: ${f.qty || 1}`,
-        });
-      });
-      openableWindows.forEach((o, idx) => {
-        itemEntries.push({
-          col1: `Openable #${idx + 1} (${o.outer})`,
-          col2: `${formatDim(o.width, measurementUnit)} × ${formatDim(o.height, measurementUnit)} · ${formatGaugeLabel(o.sectionGauge)}`,
-          col3: `Qty: ${o.qty || 1}`,
-        });
-      });
-      slidingDoors.forEach((s, idx) => {
-        itemEntries.push({
-          col1: `Sliding Door #${idx + 1} (${s.panelCount || 2}-Panel ${s.outer})`,
-          col2: `${formatDim(s.width, measurementUnit)} × ${formatDim(s.height, measurementUnit)} · ${formatGaugeLabel(s.sectionGauge)}`,
-          col3: `Qty: ${s.qty || 1}`,
-        });
-      });
-      projectExtras.forEach((ex, idx) => {
-        itemEntries.push({
-          col1: `Extra #${idx + 1} (${ex.section})`,
-          col2: `${ex.lengthFt} ft · ${formatGaugeLabel(ex.gauge)}`,
-          col3: `Qty: ${ex.qty || 1}`,
-        });
-      });
-
-      // Build Summary lines
-      const summaryLines: {
-        label: string;
-        value: string;
-        tone?: 'muted' | 'green' | 'amber' | 'grand';
-      }[] = [
-        {
-          label: 'Aluminium Gross Total:',
-          value: `Rs ${Math.round(activeQuote.alumTotal).toLocaleString()}`,
-        },
-      ];
-      if (layoutConfig.showDiscountRow) {
-        summaryLines.push({
-          label: `Discount (${markupPct}%):`,
-          value: `- Rs ${Math.round(
-            Math.max(0, activeQuote.alumTotal - activeQuote.alumWithMarkup)
-          ).toLocaleString()}`,
-          tone: 'green',
-        });
-      }
-      summaryLines.push({
-        label: 'Aluminium Net Total (After Discount):',
-        value: `Rs ${Math.round(activeQuote.alumWithMarkup).toLocaleString()}`,
-        tone: 'amber',
-      });
-      if (layoutConfig.showHardwareRow) {
-        summaryLines.push({
-          label: `Hardware (${activeQuote.totalUnits} units × Rs ${hardwareRate}):`,
-          value: `Rs ${Math.round(activeQuote.hardwareTotal).toLocaleString()}`,
-        });
-      }
-      activeQuote.glassLines.forEach((gl) => {
-        summaryLines.push({
-          label: `${gl.description} (${gl.sqft.toFixed(1)} sq.ft @ Rs ${gl.rate}):`,
-          value: `Rs ${Math.round(gl.total).toLocaleString()}`,
-        });
-      });
-      if (layoutConfig.showTransportRow && activeQuote.transportRent > 0) {
-        summaryLines.push({
-          label: 'Transport Rent:',
-          value: `Rs ${Math.round(activeQuote.transportRent).toLocaleString()}`,
-        });
-      }
-      if (layoutConfig.showLabourRow && activeQuote.labourCost > 0) {
-        summaryLines.push({
-          label: 'Labour / Installation:',
-          value: `Rs ${Math.round(activeQuote.labourCost).toLocaleString()}`,
-        });
-      }
-      summaryLines.push({
-        label: 'NET GRAND TOTAL:',
-        value: `Rs ${Math.round(activeQuote.grandTotal).toLocaleString()}`,
-        tone: 'grand',
-      });
-
-      // Paginate into structured A4 page descriptors
-      type QuotePageBlock =
-        | { kind: 'ITEMS_HEADER' }
-        | { kind: 'ITEM_ROW'; item: { col1: string; col2: string; col3: string } }
-        | { kind: 'ALUM_HEADER' }
-        | { kind: 'ALUM_ROW'; row: AluminiumCostRow }
-        | { kind: 'TOTALS_CARD' };
-
-      const startY = 204;
-      const itemHeaderH = 34;
-      const itemRowH = 34;
-      const alumHeaderH = 38;
-      const alumRowH = 38;
-      const totalsCardH = 44 + summaryLines.length * 32;
-
-      const pagesPlan: QuotePageBlock[][] = [[]];
-      let curY = startY;
-
-      const startNewPage = () => {
-        pagesPlan.push([]);
-        curY = startY;
-      };
-      const curPage = () => pagesPlan[pagesPlan.length - 1];
-
-      if (itemEntries.length > 0) {
-        if (curY + itemHeaderH + itemRowH > maxContentBottomY) startNewPage();
-        curPage().push({ kind: 'ITEMS_HEADER' });
-        curY += itemHeaderH;
-        for (const item of itemEntries) {
-          if (curY + itemRowH > maxContentBottomY) {
-            startNewPage();
-            curPage().push({ kind: 'ITEMS_HEADER' });
-            curY += itemHeaderH;
-          }
-          curPage().push({ kind: 'ITEM_ROW', item });
-          curY += itemRowH;
-        }
-        curY += 16;
-      }
-
-      if (activeQuote.aluminiumRows.length > 0) {
-        if (curY + alumHeaderH + alumRowH > maxContentBottomY) startNewPage();
-        curPage().push({ kind: 'ALUM_HEADER' });
-        curY += alumHeaderH;
-        for (const row of activeQuote.aluminiumRows) {
-          if (curY + alumRowH > maxContentBottomY) {
-            startNewPage();
-            curPage().push({ kind: 'ALUM_HEADER' });
-            curY += alumHeaderH;
-          }
-          curPage().push({ kind: 'ALUM_ROW', row });
-          curY += alumRowH;
-        }
-        curY += 18;
-      }
-
-      if (curY + totalsCardH > maxContentBottomY) {
-        startNewPage();
-      }
-      curPage().push({ kind: 'TOTALS_CARD' });
-
-      const totalPages = pagesPlan.length;
-      const pageCanvases: HTMLCanvasElement[] = [];
-
-      // Fixed column geometry for aligned borders
-      const tX = 36;
-      const tW = width - 72; // 1028px
-      const colWidths = [452, 102, 122, 166, 186]; // 44%, 10%, 12%, 16%, 18% -> sums to 1028
-      const colX = [
-        tX,
-        tX + colWidths[0],
-        tX + colWidths[0] + colWidths[1],
-        tX + colWidths[0] + colWidths[1] + colWidths[2],
-        tX + colWidths[0] + colWidths[1] + colWidths[2] + colWidths[3],
-        tX + tW,
-      ];
-
-      for (let pIdx = 0; pIdx < totalPages; pIdx++) {
-        const pgCanvas = document.createElement('canvas');
-        pgCanvas.width = width;
-        pgCanvas.height = a4PageHeight;
-        const pCtx = pgCanvas.getContext('2d');
-        if (!pCtx) continue;
-
-        renderA4PageShell(pCtx, pIdx + 1, totalPages, title);
-
-        let y = startY;
-        const blocks = pagesPlan[pIdx];
-        for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
-          const blk = blocks[bIdx];
-          if (blk.kind === 'ITEMS_HEADER') {
-            pCtx.fillStyle = '#1C222B';
-            pCtx.fillRect(tX, y, tW, itemHeaderH);
-            pCtx.strokeStyle = 'rgba(245, 183, 56, 0.5)';
-            pCtx.lineWidth = 1;
-            pCtx.strokeRect(tX, y, tW, itemHeaderH);
-            pCtx.fillStyle = '#F5B738';
-            pCtx.font = 'bold 13px sans-serif';
-            drawTruncatedText(
-              pCtx,
-              `PROJECT ITEMS & MEASUREMENTS (${activeQuote.totalUnits} Units)`,
-              tX + 12,
-              y + 22,
-              640,
-              'left'
-            );
-            pCtx.font = 'bold 12px monospace';
-            drawTruncatedText(pCtx, 'SPECIFICATIONS & QTY', width - 50, y + 22, 320, 'right');
-            y += itemHeaderH;
-          } else if (blk.kind === 'ITEM_ROW') {
-            pCtx.fillStyle = 'rgba(12, 15, 20, 0.86)';
-            pCtx.fillRect(tX, y, tW, itemRowH);
-            pCtx.strokeStyle = 'rgba(51, 65, 85, 0.85)';
-            pCtx.lineWidth = 1;
-            pCtx.strokeRect(tX, y, tW, itemRowH);
-            pCtx.fillStyle = '#F8FAFC';
-            pCtx.font = '13px sans-serif';
-            drawTruncatedText(pCtx, blk.item.col1, tX + 12, y + 22, 350, 'left');
-            pCtx.fillStyle = '#FDE68A';
-            pCtx.font = '12.5px monospace';
-            drawTruncatedText(pCtx, blk.item.col2, tX + 380, y + 22, 460, 'left');
-            pCtx.fillStyle = '#34D399';
-            pCtx.font = 'bold 12.5px monospace';
-            drawTruncatedText(pCtx, blk.item.col3, width - 50, y + 22, 150, 'right');
-            y += itemRowH;
-            const nextKind = blocks[bIdx + 1]?.kind;
-            if (nextKind && nextKind !== 'ITEM_ROW') y += 16;
-          } else if (blk.kind === 'ALUM_HEADER') {
-            pCtx.fillStyle = '#1C222B';
-            pCtx.fillRect(tX, y, tW, alumHeaderH);
-            pCtx.strokeStyle = 'rgba(100, 116, 139, 0.85)';
-            pCtx.lineWidth = 1;
-            pCtx.strokeRect(tX, y, tW, alumHeaderH);
-            for (let c = 1; c <= 4; c++) {
-              pCtx.beginPath();
-              pCtx.moveTo(colX[c], y);
-              pCtx.lineTo(colX[c], y + alumHeaderH);
-              pCtx.stroke();
-            }
-            pCtx.fillStyle = '#FDE68A';
-            pCtx.font = 'bold 13px sans-serif';
-            drawTruncatedText(pCtx, 'Section / Item', colX[0] + 14, y + 24, colWidths[0] - 24, 'left');
-            drawTruncatedText(
-              pCtx,
-              'Bars',
-              colX[1] + colWidths[1] / 2,
-              y + 24,
-              colWidths[1] - 12,
-              'center'
-            );
-            drawTruncatedText(
-              pCtx,
-              'Feet',
-              colX[2] + colWidths[2] / 2,
-              y + 24,
-              colWidths[2] - 12,
-              'center'
-            );
-            drawTruncatedText(pCtx, 'Rate/ft', colX[4] - 14, y + 24, colWidths[3] - 20, 'right');
-            drawTruncatedText(pCtx, 'Amount', colX[5] - 14, y + 24, colWidths[4] - 20, 'right');
-            y += alumHeaderH;
-          } else if (blk.kind === 'ALUM_ROW') {
-            const r = blk.row;
-            pCtx.fillStyle = 'rgba(12, 15, 20, 0.88)';
-            pCtx.fillRect(tX, y, tW, alumRowH);
-            pCtx.strokeStyle = 'rgba(51, 65, 85, 0.85)';
-            pCtx.lineWidth = 1;
-            pCtx.strokeRect(tX, y, tW, alumRowH);
-            for (let c = 1; c <= 4; c++) {
-              pCtx.beginPath();
-              pCtx.moveTo(colX[c], y);
-              pCtx.lineTo(colX[c], y + alumRowH);
-              pCtx.stroke();
-            }
-            pCtx.fillStyle = '#FFFFFF';
-            pCtx.font = '13.5px sans-serif';
-            drawTruncatedText(
-              pCtx,
-              `${resolveSectionLabel(r.section)} (${formatGaugeLabel(r.gauge)})`,
-              colX[0] + 14,
-              y + 24,
-              colWidths[0] - 24,
-              'left'
-            );
-            pCtx.fillStyle = '#E2E8F0';
-            pCtx.font = '13.5px monospace';
-            drawTruncatedText(
-              pCtx,
-              String(r.bars),
-              colX[1] + colWidths[1] / 2,
-              y + 24,
-              colWidths[1] - 12,
-              'center'
-            );
-            drawTruncatedText(
-              pCtx,
-              String(r.totalFt),
-              colX[2] + colWidths[2] / 2,
-              y + 24,
-              colWidths[2] - 12,
-              'center'
-            );
-            drawTruncatedText(
-              pCtx,
-              `Rs ${Math.round(r.ratePerFt).toLocaleString()}`,
-              colX[4] - 14,
-              y + 24,
-              colWidths[3] - 20,
-              'right'
-            );
-            pCtx.fillStyle = '#F5B738';
-            pCtx.font = 'bold 14px monospace';
-            drawTruncatedText(
-              pCtx,
-              `Rs ${Math.round(r.cost).toLocaleString()}`,
-              colX[5] - 14,
-              y + 24,
-              colWidths[4] - 20,
-              'right'
-            );
-            y += alumRowH;
-            const nextKind = blocks[bIdx + 1]?.kind;
-            if (nextKind && nextKind !== 'ALUM_ROW') y += 18;
-          } else if (blk.kind === 'TOTALS_CARD') {
-            pCtx.fillStyle = 'rgba(12, 15, 20, 0.92)';
-            pCtx.fillRect(tX, y, tW, totalsCardH);
-            pCtx.strokeStyle = 'rgba(100, 116, 139, 0.85)';
-            pCtx.lineWidth = 1.25;
-            pCtx.strokeRect(tX, y, tW, totalsCardH);
-
-            let ty = y + 28;
-            summaryLines.forEach((sl) => {
-              if (sl.tone === 'grand') {
-                pCtx.strokeStyle = 'rgba(245, 183, 56, 0.65)';
-                pCtx.lineWidth = 1.5;
-                pCtx.beginPath();
-                pCtx.moveTo(tX + 16, ty - 16);
-                pCtx.lineTo(tX + tW - 16, ty - 16);
-                pCtx.stroke();
-                ty += 6;
-                pCtx.fillStyle = '#F5B738';
-                pCtx.font = 'bold 18px monospace';
-                drawTruncatedText(pCtx, sl.label, tX + 18, ty, 620, 'left');
-                drawTruncatedText(pCtx, sl.value, tX + tW - 18, ty, 320, 'right');
-              } else {
-                pCtx.fillStyle =
-                  sl.tone === 'green'
-                    ? '#34D399'
-                    : sl.tone === 'amber'
-                    ? '#FCD34D'
-                    : '#CBD5E1';
-                pCtx.font = sl.tone === 'amber' ? 'bold 13.5px monospace' : '13.5px monospace';
-                drawTruncatedText(pCtx, sl.label, tX + 18, ty, 660, 'left');
-
-                pCtx.fillStyle =
-                  sl.tone === 'green'
-                    ? '#34D399'
-                    : sl.tone === 'amber'
-                    ? '#F5B738'
-                    : '#FFFFFF';
-                pCtx.font = 'bold 14px monospace';
-                drawTruncatedText(pCtx, sl.value, tX + tW - 18, ty, 280, 'right');
-              }
-              ty += 32;
-            });
-            y += totalsCardH;
-          }
-        }
-
-        pageCanvases.push(pgCanvas);
-      }
-
-      const canvas = stitchCanvasesVertical(pageCanvases);
-      return { canvas, pageCanvases, title };
-    }
 
     // Non-Quotation Charts: CUTTING, LENGTH, GLASS (also cleanly A4 multi-page paginated)
     const lines: { left: string; mid?: string; right: string; highlight?: boolean }[] = [];
@@ -2193,7 +2865,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
     }
 
     const rowH = 38;
-    const startY = 206;
+    const startY = customerStripY + 46;
     const rowsPerPage = Math.max(1, Math.floor((maxContentBottomY - startY) / rowH));
     const chunks: typeof lines[] = [];
     for (let i = 0; i < lines.length; i += rowsPerPage) {
@@ -2215,23 +2887,39 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
 
       let y = startY;
       chunks[pIdx].forEach((ln) => {
-        pCtx.fillStyle = ln.highlight ? 'rgba(245, 183, 56, 0.16)' : 'rgba(12, 15, 20, 0.85)';
-        pCtx.fillRect(36, y, width - 72, 34);
-        pCtx.strokeStyle = ln.highlight ? 'rgba(245, 183, 56, 0.5)' : 'rgba(51, 65, 85, 0.75)';
+        pCtx.strokeStyle = ln.highlight
+          ? isLightCanvasPaper
+            ? 'rgba(180, 130, 20, 0.55)'
+            : 'rgba(245, 183, 56, 0.5)'
+          : isLightCanvasPaper
+          ? 'rgba(17, 24, 39, 0.22)'
+          : 'rgba(212, 175, 55, 0.25)';
         pCtx.lineWidth = 1;
         pCtx.strokeRect(36, y, width - 72, 34);
 
-        pCtx.fillStyle = ln.highlight ? '#F5B738' : '#F8FAFC';
+        pCtx.fillStyle = ln.highlight
+          ? isLightCanvasPaper
+            ? '#92400E'
+            : '#F5B738'
+          : isLightCanvasPaper
+          ? '#111827'
+          : '#F8FAFC';
         pCtx.font = ln.highlight ? 'bold 14.5px sans-serif' : '13.5px sans-serif';
         drawTruncatedText(pCtx, ln.left, 50, y + 22, ln.mid ? 375 : 720, 'left');
 
         if (ln.mid) {
-          pCtx.fillStyle = '#FDE68A';
+          pCtx.fillStyle = isLightCanvasPaper ? '#92400E' : '#FDE68A';
           pCtx.font = '12.5px monospace';
           drawTruncatedText(pCtx, ln.mid, 438, y + 22, 390, 'left');
         }
 
-        pCtx.fillStyle = ln.highlight ? '#F5B738' : '#34D399';
+        pCtx.fillStyle = ln.highlight
+          ? isLightCanvasPaper
+            ? '#92400E'
+            : '#F5B738'
+          : isLightCanvasPaper
+          ? '#047857'
+          : '#34D399';
         pCtx.font = ln.highlight ? 'bold 15px monospace' : 'bold 13.5px monospace';
         drawTruncatedText(pCtx, ln.right, width - 50, y + 22, 240, 'right');
         y += rowH;
@@ -2244,7 +2932,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
     return { canvas, pageCanvases, title };
   };
 
-  // High-Resolution Canvas Builder for Saved History Quotation Item
+  // High-Resolution Multi-Page A4 Canvas Builder for Saved History Quotation Item (includes ALL extraPieces & exact saved state)
   const buildHistoryExportCanvas = async (
     item: SavedQuotation
   ): Promise<{
@@ -2252,207 +2940,129 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
     pageCanvases: HTMLCanvasElement[];
     title: string;
   } | null> => {
-    const loadImg = loadExportImageSafe;
+    const safeParseArr = <T,>(json?: string): T[] => {
+      if (!json || typeof json !== 'string') return [];
+      try {
+        const parsed = JSON.parse(json);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    };
+    const safeParseObj = <T extends Record<string, any>>(json?: string): T | null => {
+      if (!json || typeof json !== 'string') return null;
+      try {
+        const parsed = JSON.parse(json);
+        return parsed && typeof parsed === 'object' ? parsed : null;
+      } catch {
+        return null;
+      }
+    };
 
-    const lines: { left: string; mid?: string; right: string; highlight?: boolean }[] = [
-      {
-        left: 'Project Items Summary',
-        mid: `${item.totalUnits} Total Units (${formatGaugeLabel(item.gauge)} · ${normalizeOfficialColor(item.color)})`,
-        right: item.itemsSummary,
-      },
-      {
-        left: 'Aluminium Net Total',
-        right: `Rs ${Math.round(item.alumTotal).toLocaleString()}`,
-      },
-      {
-        left: 'Hardware Total',
-        right: `Rs ${Math.round(item.hardwareTotal).toLocaleString()}`,
-      },
-      {
-        left: 'Glass Total Bill',
-        right: `Rs ${Math.round(item.glassTotal).toLocaleString()}`,
-      },
-    ];
-    if (item.transportRent > 0) {
-      lines.push({
-        left: 'Transport Rent',
-        right: `Rs ${Math.round(item.transportRent).toLocaleString()}`,
-      });
-    }
-    if (item.labourCost > 0) {
-      lines.push({
-        left: 'Labour / Installation',
-        right: `Rs ${Math.round(item.labourCost).toLocaleString()}`,
-      });
-    }
-    lines.push({
-      left: 'NET GRAND TOTAL',
-      right: `Rs ${Math.round(item.grandTotal).toLocaleString()}`,
-      highlight: true,
+    const parsedWindows = safeParseArr<WindowItem>(item.windowsJson);
+    const parsedDgWindows = safeParseArr<DgWindowItem>(item.dgWindowsJson);
+    const parsedDoors = safeParseArr<DoorItem>(item.doorsJson);
+    const parsedFix = safeParseArr<FixFrameItem>(item.fixframesJson);
+    const parsedOpenable = safeParseArr<OpenableWindowItem>(item.openableWindowsJson);
+    const parsedSliding = safeParseArr<SlidingDoorItem>(item.slidingDoorsJson);
+    const parsedExtras = safeParseArr<ExtraPiece>(
+      item.extraPiecesJson && item.extraPiecesJson !== '[]'
+        ? item.extraPiecesJson
+        : item.projectExtrasJson
+    );
+
+    const parsedRates = safeParseObj<Record<string, Record<string, Record<string, number>>>>(
+      item.customRatesJson
+    );
+    const parsedGlassRates = safeParseObj<Record<string, Record<string, number>>>(
+      item.glassRatesJson
+    );
+    const parsedCustomSections = item.customSectionsJson
+      ? safeParseArr<string>(item.customSectionsJson)
+      : customSections;
+    const parsedHiddenSections = item.hiddenSectionsJson
+      ? safeParseArr<string>(item.hiddenSectionsJson)
+      : hiddenSections;
+    const parsedLh = safeParseObj<{
+      customLetterheadBgUrl?: string;
+      sheetConfig?: Partial<ClientAppLayoutControlConfig>;
+    }>(item.letterheadConfigJson);
+
+    const histLayoutConfig: ClientAppLayoutControlConfig = {
+      ...layoutConfig,
+      ...(parsedLh?.sheetConfig || {}),
+    };
+    const histBgUrl =
+      parsedLh?.customLetterheadBgUrl && isValidImageSrc(parsedLh.customLetterheadBgUrl)
+        ? parsedLh.customLetterheadBgUrl
+        : safeLetterheadBgUrl;
+
+    const histSnap: QuoteSnapshotParams = {
+      windows: parsedWindows,
+      dgWindows: parsedDgWindows,
+      doors: parsedDoors,
+      fixframes: parsedFix,
+      openableWindows: parsedOpenable,
+      slidingDoors: parsedSliding,
+      projectExtras: parsedExtras,
+      ctxGauge: item.gauge ? normalizeGauge(item.gauge) : ctxGauge,
+      ctxGaugeMode: item.ctxGaugeMode || ctxGaugeMode,
+      ctxColor: item.color ? normalizeOfficialColor(item.color) : ctxColor,
+      ctxFrameType: item.frameType || ctxFrameType,
+      ctxGlassMode: item.ctxGlassMode || ctxGlassMode,
+      ctxGlassGauge: item.ctxGlassGauge || ctxGlassGauge,
+      ctxGlassColor: item.ctxGlassColor || ctxGlassColor,
+      glassFittingOption: item.glassFittingOption || glassFittingOption,
+      measurementUnit: item.unit || measurementUnit,
+      rates: parsedRates || rates,
+      glassRates: parsedGlassRates || glassRates,
+      customSections: parsedCustomSections,
+      hiddenSections: parsedHiddenSections,
+      hardwareRate:
+        typeof item.hardwareRate === 'number' && !Number.isNaN(item.hardwareRate)
+          ? item.hardwareRate
+          : hardwareRate,
+      markupPct:
+        typeof item.discount === 'number' && !Number.isNaN(item.discount)
+          ? item.discount
+          : markupPct,
+      transportRent:
+        typeof item.transportRent === 'number' && !Number.isNaN(item.transportRent)
+          ? item.transportRent
+          : 0,
+      labourCost:
+        typeof item.labourCost === 'number' && !Number.isNaN(item.labourCost)
+          ? item.labourCost
+          : 0,
+      layoutConfig: histLayoutConfig,
+    };
+
+    const histQuote = calculateQuotationFromSnapshot(histSnap, histSnap.ctxFrameType);
+    const useSavedTotalsFallback =
+      item.grandTotal > 0 &&
+      !item.customRatesJson &&
+      Math.abs(histQuote.grandTotal - item.grandTotal) > 2
+        ? {
+            alumTotal: item.alumTotal,
+            hardwareTotal: item.hardwareTotal,
+            glassTotal: item.glassTotal,
+            transportRent: item.transportRent,
+            labourCost: item.labourCost,
+            grandTotal: item.grandTotal,
+          }
+        : undefined;
+
+    return renderQuotationDocumentCanvases({
+      snap: histSnap,
+      quoteRes: histQuote,
+      title: 'OFFICIAL QUOTATION',
+      customerNameStr: item.customerName || item.label || 'Valued Client',
+      customerPhoneStr: item.customerPhone || '',
+      quoteRefStr: item.quoteNumber || quoteRefNumber,
+      dateStr: item.timestamp,
+      bgUrl: histBgUrl,
+      savedTotalsFallback: useSavedTotalsFallback,
     });
-
-    const width = 1100;
-    const height = 1556; // Exact 210:297 A4 Portrait aspect ratio
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-
-    ctx.fillStyle = '#0B132B';
-    ctx.fillRect(0, 0, width, height);
-
-    if (layoutConfig.showLetterheadBackground && safeLetterheadBgUrl) {
-      let bgImg = await loadImg(safeLetterheadBgUrl);
-      if (!bgImg && safeLetterheadBgUrl !== bossLetterheadCleanImg) {
-        bgImg = await loadImg(bossLetterheadCleanImg);
-      }
-      if (bgImg) {
-        ctx.save();
-        const rawBrightness = layoutConfig.letterheadBrightness ?? 1.15;
-        const rawOpacity = Math.max(0, Math.min(1, layoutConfig.letterheadOpacity ?? 1));
-        ctx.globalAlpha = rawOpacity;
-        try {
-          ctx.filter = `brightness(${Math.round(rawBrightness * 100)}%)`;
-        } catch {}
-        ctx.drawImage(bgImg, 0, 0, width, height);
-        ctx.restore();
-      }
-    }
-
-    ctx.fillStyle = '#0B101A';
-    ctx.fillRect(18, 18, width - 36, 124);
-
-    ctx.strokeStyle = '#F5B738';
-    ctx.lineWidth = 4;
-    ctx.strokeRect(16, 16, width - 32, height - 32);
-
-    const logoImg = await loadImg(activeShopLogoUrl);
-    if (logoImg) {
-      const bx = 38;
-      const by = 32;
-      const bs = 84;
-      const cx = bx + bs / 2;
-      const cy = by + bs / 2;
-      const radius = bs / 2;
-      const drawBadgePath = () => {
-        ctx.beginPath();
-        ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-        ctx.closePath();
-      };
-      ctx.save();
-      drawBadgePath();
-      ctx.fillStyle = '#0C0F14';
-      ctx.fill();
-      ctx.clip();
-      const iw = logoImg.naturalWidth || logoImg.width || bs;
-      const ih = logoImg.naturalHeight || logoImg.height || bs;
-      const scale = Math.max(bs / iw, bs / ih);
-      const dw = iw * scale;
-      const dh = ih * scale;
-      ctx.drawImage(logoImg, cx - dw / 2, cy - dh / 2, dw, dh);
-      ctx.restore();
-      ctx.strokeStyle = '#F5B738';
-      ctx.lineWidth = 3;
-      drawBadgePath();
-      ctx.stroke();
-    }
-
-    ctx.fillStyle = '#F5B738';
-    ctx.font = 'bold 25px sans-serif';
-    drawTruncatedText(ctx, companyName || 'BOSS ALUMINIUM & GLASS', 138, 60, 470);
-    ctx.fillStyle = '#FDE68A';
-    ctx.font = '600 13.5px sans-serif';
-    drawTruncatedText(ctx, companyTagline || 'STRONGER · SMARTER · BETTER', 138, 86, 470);
-    ctx.fillStyle = '#CBD5E1';
-    ctx.font = '12.5px sans-serif';
-    drawTruncatedText(
-      ctx,
-      `Phone: ${companyPhone} · ${companyAddress}${companyNtn?.trim() ? ` · NTN: ${companyNtn.trim()}` : ''}`,
-      138,
-      112,
-      470
-    );
-
-    const title = 'SAVED OFFICIAL QUOTATION';
-    ctx.fillStyle = '#F5B738';
-    ctx.font = 'bold 17px monospace';
-    drawTruncatedText(ctx, title, width - 40, 56, 435, 'right');
-    ctx.fillStyle = '#FDE68A';
-    ctx.font = 'bold 12.5px monospace';
-    drawTruncatedText(ctx, 'Page 1 of 1', width - 40, 80, 435, 'right');
-    ctx.fillStyle = '#E2E8F0';
-    ctx.font = '12.5px monospace';
-    drawTruncatedText(ctx, `Saved Date: ${item.timestamp}`, width - 40, 102, 435, 'right');
-    drawTruncatedText(
-      ctx,
-      `Customer: ${item.customerName || item.label} ${item.customerPhone ? `(${item.customerPhone})` : ''}`,
-      width - 40,
-      124,
-      435,
-      'right'
-    );
-
-    ctx.strokeStyle = '#F5B738';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(36, 142);
-    ctx.lineTo(width - 36, 142);
-    ctx.stroke();
-
-    let y = 190;
-    lines.forEach((ln) => {
-      ctx.fillStyle = ln.highlight ? 'rgba(245, 183, 56, 0.18)' : 'rgba(12, 15, 20, 0.85)';
-      ctx.fillRect(36, y - 26, width - 72, 38);
-      ctx.strokeStyle = ln.highlight ? 'rgba(245, 183, 56, 0.55)' : 'rgba(51, 65, 85, 0.8)';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(36, y - 26, width - 72, 38);
-
-      ctx.fillStyle = ln.highlight ? '#F5B738' : '#F8FAFC';
-      ctx.font = ln.highlight ? 'bold 16px sans-serif' : '15px sans-serif';
-      drawTruncatedText(ctx, ln.left, 52, y - 2, ln.mid ? 270 : 700, 'left');
-
-      if (ln.mid) {
-        ctx.fillStyle = '#FDE68A';
-        ctx.font = '13px monospace';
-        drawTruncatedText(ctx, ln.mid, 330, y - 2, 460, 'left');
-      }
-
-      ctx.fillStyle = ln.highlight ? '#F5B738' : '#34D399';
-      ctx.font = ln.highlight ? 'bold 17px monospace' : 'bold 15px monospace';
-      drawTruncatedText(ctx, ln.right, width - 52, y - 2, 260, 'right');
-      y += 46;
-    });
-
-    ctx.strokeStyle = 'rgba(245, 183, 56, 0.35)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(40, height - 74);
-    ctx.lineTo(width - 40, height - 74);
-    ctx.stroke();
-
-    ctx.fillStyle = '#94A3B8';
-    ctx.font = '12px sans-serif';
-    drawTruncatedText(
-      ctx,
-      `Terms & Conditions: ${layoutConfig.quotationFooterTerms || ''}`,
-      44,
-      height - 44,
-      width - 280,
-      'left'
-    );
-    ctx.fillStyle = '#FDE68A';
-    ctx.font = 'bold 12px sans-serif';
-    drawTruncatedText(
-      ctx,
-      layoutConfig.quotationSignatureLabel || 'Authorized Signature',
-      width - 44,
-      height - 44,
-      220,
-      'right'
-    );
-
-    return { canvas, pageCanvases: [canvas], title };
   };
 
   const buildExportFilesForTarget = async (
@@ -2462,8 +3072,10 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
   ): Promise<{
     title: string;
     pngFile: File;
+    pngFiles: File[];
     pdfFile: File;
     pngUrl: string;
+    pngUrls: string[];
     pdfUrl: string;
   } | null> => {
     const built =
@@ -2484,21 +3096,46 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
         : canvasToPdfBlob(canvas);
     const pdfFile = new File([pdfBlob], `${baseSlug}.pdf`, { type: 'application/pdf' });
 
-    const pngBlob = await new Promise<Blob | null>((resolve) => {
-      try {
-        canvas.toBlob((b) => resolve(b), 'image/png');
-      } catch {
-        resolve(null);
+    const sourceCanvases = pageCanvases && pageCanvases.length > 0 ? pageCanvases : [canvas];
+    const isQuotationTarget =
+      target.kind === 'HISTORY' || (target.kind === 'CHART' && target.chartType === 'QUOTATION');
+    const pngFiles: File[] = [];
+    for (let idx = 0; idx < sourceCanvases.length; idx++) {
+      const pgCanvas = sourceCanvases[idx];
+      const pageFileName =
+        sourceCanvases.length > 1
+          ? isQuotationTarget
+            ? `Quotation-Page-${idx + 1}.png`
+            : `${baseSlug}-Page-${idx + 1}.png`
+          : isQuotationTarget
+          ? `Quotation-Page-1.png`
+          : `${baseSlug}.png`;
+      const pgBlob = await new Promise<Blob | null>((resolve) => {
+        try {
+          pgCanvas.toBlob((b) => resolve(b), 'image/png');
+        } catch {
+          resolve(null);
+        }
+      });
+      if (pgBlob) {
+        pngFiles.push(new File([pgBlob], pageFileName, { type: 'image/png' }));
+      } else {
+        try {
+          pngFiles.push(dataUrlToFile(pgCanvas.toDataURL('image/png'), pageFileName));
+        } catch {}
       }
-    });
-    if (!pngBlob) return null;
-    const pngFile = new File([pngBlob], `${baseSlug}.png`, { type: 'image/png' });
+    }
+
+    if (pngFiles.length === 0) return null;
+    const pngUrls = pngFiles.map((f) => URL.createObjectURL(f));
 
     return {
       title,
-      pngFile,
+      pngFile: pngFiles[0],
+      pngFiles,
       pdfFile,
-      pngUrl: URL.createObjectURL(pngFile),
+      pngUrl: pngUrls[0],
+      pngUrls,
       pdfUrl: URL.createObjectURL(pdfFile),
     };
   };
@@ -2506,7 +3143,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
   useEffect(() => {
     let cancelled = false;
     setPreparedExportAssets((prev) => {
-      if (prev?.pngUrl) URL.revokeObjectURL(prev.pngUrl);
+      prev?.pngUrls?.forEach((u) => URL.revokeObjectURL(u));
       if (prev?.pdfUrl) URL.revokeObjectURL(prev.pdfUrl);
       return null;
     });
@@ -2518,7 +3155,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
     buildExportFilesForTarget(shareModalTarget)
       .then((res) => {
         if (cancelled) {
-          if (res?.pngUrl) URL.revokeObjectURL(res.pngUrl);
+          res?.pngUrls?.forEach((u) => URL.revokeObjectURL(u));
           if (res?.pdfUrl) URL.revokeObjectURL(res.pdfUrl);
           return;
         }
@@ -2536,7 +3173,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shareModalTarget]);
 
-  // Unified Export / Share Executor (uses pre-built files synchronously so mobile user gesture never expires)
+  // Unified Export / Share Executor (uses pre-built per-page PNG files & PDF synchronously)
   const executeExportTarget = async (
     target:
       | { kind: 'CHART'; chartType: 'CUTTING' | 'LENGTH' | 'GLASS' | 'QUOTATION' }
@@ -2547,35 +3184,40 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
   ) => {
     setIsGeneratingExport(format);
     try {
-      let fileToExport: File | null = preparedExportAssets
+      let filesToExport: File[] = preparedExportAssets
         ? format === 'PDF'
-          ? preparedExportAssets.pdfFile
-          : preparedExportAssets.pngFile
-        : null;
+          ? [preparedExportAssets.pdfFile]
+          : preparedExportAssets.pngFiles
+        : [];
       let docTitle = preparedExportAssets?.title || 'Official Quotation';
 
-      if (!fileToExport) {
+      if (filesToExport.length === 0) {
         const freshlyBuilt = await buildExportFilesForTarget(target);
         if (!freshlyBuilt) {
           showSettingsToast('Unable to render document for export.');
           return;
         }
         docTitle = freshlyBuilt.title;
-        fileToExport = format === 'PDF' ? freshlyBuilt.pdfFile : freshlyBuilt.pngFile;
-        URL.revokeObjectURL(freshlyBuilt.pngUrl);
+        filesToExport =
+          format === 'PDF' ? [freshlyBuilt.pdfFile] : freshlyBuilt.pngFiles;
+        freshlyBuilt.pngUrls.forEach((u) => URL.revokeObjectURL(u));
         URL.revokeObjectURL(freshlyBuilt.pdfUrl);
       }
 
       if (action === 'DOWNLOAD') {
-        downloadBlobFile(fileToExport, fileToExport.name);
+        await downloadFilesSequentially(filesToExport, 420);
         showSettingsToast(
           customToastMsg ||
-            `✅ ${format === 'PDF' ? 'PDF Document' : 'Picture (PNG)'} mobile mein save ho gayi: ${fileToExport.name}`
+            (format === 'PDF'
+              ? `✅ PDF Document mobile mein save ho gayi: ${filesToExport[0].name}`
+              : filesToExport.length > 1
+              ? `✅ ${filesToExport.length} separate A4 page images saved!`
+              : `✅ Picture (PNG) save ho gayi: ${filesToExport[0].name}`)
         );
         setShareModalTarget(null);
       } else {
-        const shareResult = await shareOrDownloadFile({
-          file: fileToExport,
+        const shareResult = await shareOrDownloadFiles({
+          files: filesToExport,
           title: 'BOSS Quotation',
           text:
             target.kind === 'HISTORY'
@@ -2588,10 +3230,20 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
           alsoDownloadOnFallback: true,
         });
         if (shareResult === 'shared') {
-          showSettingsToast(`✅ ${format === 'PDF' ? 'PDF Document' : 'Picture (PNG)'} shared!`);
+          showSettingsToast(
+            format === 'PDF'
+              ? '✅ PDF Document shared!'
+              : filesToExport.length > 1
+              ? `✅ ${filesToExport.length} Quotation Page Images shared!`
+              : '✅ Picture (PNG) shared!'
+          );
           setShareModalTarget(null);
         } else if (shareResult === 'downloaded') {
-          showSettingsToast('File saved to Downloads — ready to attach in WhatsApp');
+          showSettingsToast(
+            filesToExport.length > 1
+              ? `${filesToExport.length} page images saved to Downloads — ready to attach in WhatsApp`
+              : 'File saved to Downloads — ready to attach in WhatsApp'
+          );
           setShareModalTarget(null);
         }
       }
@@ -3527,19 +4179,16 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                           <label className="block text-[10px] text-slate-400 mb-0.5 truncate">
                             Width ({unitLabel(measurementUnit)})
                           </label>
-                          <input
-                            type="text"
-                            defaultValue={formatDimValueOnly(win.width, measurementUnit)}
-                            onBlur={(e) => {
-                              const parsed = parseDimToInches(e.target.value, measurementUnit);
-                              if (parsed > 0) {
-                                onUpdateWindows(
-                                  windows.map((w) =>
-                                    w.id === win.id ? { ...w, width: parsed } : w
-                                  )
-                                );
-                              }
-                            }}
+                          <DimensionInput
+                            inches={win.width}
+                            unit={measurementUnit}
+                            onCommitInches={(parsed) =>
+                              onUpdateWindows(
+                                windows.map((w) =>
+                                  w.id === win.id ? { ...w, width: parsed } : w
+                                )
+                              )
+                            }
                             className="w-full px-2.5 py-1.5 rounded-lg bg-[#0C0F14] border border-slate-700 text-xs sm:text-sm font-mono font-semibold text-white"
                           />
                         </div>
@@ -3547,19 +4196,16 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                           <label className="block text-[10px] text-slate-400 mb-0.5 truncate">
                             Height ({unitLabel(measurementUnit)})
                           </label>
-                          <input
-                            type="text"
-                            defaultValue={formatDimValueOnly(win.height, measurementUnit)}
-                            onBlur={(e) => {
-                              const parsed = parseDimToInches(e.target.value, measurementUnit);
-                              if (parsed > 0) {
-                                onUpdateWindows(
-                                  windows.map((w) =>
-                                    w.id === win.id ? { ...w, height: parsed } : w
-                                  )
-                                );
-                              }
-                            }}
+                          <DimensionInput
+                            inches={win.height}
+                            unit={measurementUnit}
+                            onCommitInches={(parsed) =>
+                              onUpdateWindows(
+                                windows.map((w) =>
+                                  w.id === win.id ? { ...w, height: parsed } : w
+                                )
+                              )
+                            }
                             className="w-full px-2.5 py-1.5 rounded-lg bg-[#0C0F14] border border-slate-700 text-xs sm:text-sm font-mono font-semibold text-white"
                           />
                         </div>
@@ -3955,20 +4601,16 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                           <label className="block text-[10px] text-slate-400 mb-0.5 truncate">
                             Width ({unitLabel(measurementUnit)})
                           </label>
-                          <input
-                            key={`${dw.id}-w-${dw.width}-${measurementUnit}`}
-                            type="text"
-                            defaultValue={formatDimValueOnly(dw.width, measurementUnit)}
-                            onBlur={(e) => {
-                              const parsed = parseDimToInches(e.target.value, measurementUnit);
-                              if (parsed > 0) {
-                                onUpdateDgWindows(
-                                  dgWindows.map((item) =>
-                                    item.id === dw.id ? { ...item, width: parsed } : item
-                                  )
-                                );
-                              }
-                            }}
+                          <DimensionInput
+                            inches={dw.width}
+                            unit={measurementUnit}
+                            onCommitInches={(parsed) =>
+                              onUpdateDgWindows(
+                                dgWindows.map((item) =>
+                                  item.id === dw.id ? { ...item, width: parsed } : item
+                                )
+                              )
+                            }
                             className="w-full px-2.5 py-1.5 rounded-lg bg-[#0C0F14] border border-slate-700 text-xs sm:text-sm font-mono font-semibold text-white"
                           />
                         </div>
@@ -3976,20 +4618,16 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                           <label className="block text-[10px] text-slate-400 mb-0.5 truncate">
                             Height ({unitLabel(measurementUnit)})
                           </label>
-                          <input
-                            key={`${dw.id}-h-${dw.height}-${measurementUnit}`}
-                            type="text"
-                            defaultValue={formatDimValueOnly(dw.height, measurementUnit)}
-                            onBlur={(e) => {
-                              const parsed = parseDimToInches(e.target.value, measurementUnit);
-                              if (parsed > 0) {
-                                onUpdateDgWindows(
-                                  dgWindows.map((item) =>
-                                    item.id === dw.id ? { ...item, height: parsed } : item
-                                  )
-                                );
-                              }
-                            }}
+                          <DimensionInput
+                            inches={dw.height}
+                            unit={measurementUnit}
+                            onCommitInches={(parsed) =>
+                              onUpdateDgWindows(
+                                dgWindows.map((item) =>
+                                  item.id === dw.id ? { ...item, height: parsed } : item
+                                )
+                              )
+                            }
                             className="w-full px-2.5 py-1.5 rounded-lg bg-[#0C0F14] border border-slate-700 text-xs sm:text-sm font-mono font-semibold text-white"
                           />
                         </div>
@@ -4236,6 +4874,10 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                 d59Qty: 0,
                 d59aQty: 0,
                 d52Qty: 0,
+                d59HeightQty: 0,
+                d59WidthQty: 0,
+                d59aHeightQty: 0,
+                d59aWidthQty: 0,
                 extras: [],
               },
             ]);
@@ -4437,62 +5079,128 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                           </div>
                         </div>
 
-                        {/* Top 3-Col Counters Strip: D59, D59A, D52 */}
-                        <div className="grid grid-cols-3 gap-1.5 p-1.5 rounded-lg bg-[#0C0F14] border border-slate-800">
-                          {[
-                            {
-                              label: 'D59 (Pcs)',
-                              val: item.d59Qty,
-                              set: (v: number) =>
-                                updateFn(
-                                  currentList.map((i) =>
-                                    i.id === item.id ? { ...i, d59Qty: v } : i
-                                  ) as any
-                                ),
-                            },
-                            {
-                              label: 'D59A (Pcs)',
-                              val: item.d59aQty,
-                              set: (v: number) =>
-                                updateFn(
-                                  currentList.map((i) =>
-                                    i.id === item.id ? { ...i, d59aQty: v } : i
-                                  ) as any
-                                ),
-                            },
-                            {
-                              label: 'D52 (Pcs)',
-                              val: item.d52Qty,
-                              set: (v: number) =>
-                                updateFn(
-                                  currentList.map((i) =>
-                                    i.id === item.id ? { ...i, d52Qty: v } : i
-                                  ) as any
-                                ),
-                            },
-                          ].map((cnt, cIdx) => (
-                            <div key={cIdx} className="text-center">
-                              <div className="text-[9px] text-slate-400 truncate">{cnt.label}</div>
-                              <div className="flex items-center justify-center gap-2 mt-0.5 font-mono text-xs">
-                                <button
-                                  type="button"
-                                  onClick={() => cnt.set(Math.max(0, cnt.val - 1))}
-                                  className="boss-flat-btn text-[#F5B738] font-black px-1 cursor-pointer"
-                                >
-                                  -
-                                </button>
-                                <span className="font-bold text-white tabular-nums">{cnt.val}</span>
-                                <button
-                                  type="button"
-                                  onClick={() => cnt.set(cnt.val + 1)}
-                                  className="boss-flat-btn text-[#F5B738] font-black px-1 cursor-pointer"
-                                >
-                                  +
-                                </button>
+                        {/* Top Counters Strip: Fix Frame has 4 D59/D59A (Height & Width) counters & NO D52; Doors/Openables keep D59, D59A, D52 */}
+                        {doorSubTab === 'FIX' ? (
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1.5 rounded-lg bg-[#0C0F14] border border-slate-800">
+                            {(() => {
+                              const fx = item as FixFrameItem;
+                              return [
+                                {
+                                  label: 'D59 Height (Pcs)',
+                                  val: fx.d59HeightQty ?? 0,
+                                  set: (v: number) =>
+                                    onUpdateFixFrames(
+                                      fixframes.map((i) =>
+                                        i.id === fx.id ? { ...i, d59HeightQty: v, d59Qty: 0, d52Qty: 0 } : i
+                                      )
+                                    ),
+                                },
+                                {
+                                  label: 'D59 Width (Pcs)',
+                                  val: fx.d59WidthQty !== undefined ? fx.d59WidthQty : fx.d59Qty || 0,
+                                  set: (v: number) =>
+                                    onUpdateFixFrames(
+                                      fixframes.map((i) =>
+                                        i.id === fx.id ? { ...i, d59WidthQty: v, d59Qty: 0, d52Qty: 0 } : i
+                                      )
+                                    ),
+                                },
+                                {
+                                  label: 'D59A Height (Pcs)',
+                                  val: fx.d59aHeightQty ?? 0,
+                                  set: (v: number) =>
+                                    onUpdateFixFrames(
+                                      fixframes.map((i) =>
+                                        i.id === fx.id ? { ...i, d59aHeightQty: v, d59aQty: 0, d52Qty: 0 } : i
+                                      )
+                                    ),
+                                },
+                                {
+                                  label: 'D59A Width (Pcs)',
+                                  val: fx.d59aWidthQty !== undefined ? fx.d59aWidthQty : fx.d59aQty || 0,
+                                  set: (v: number) =>
+                                    onUpdateFixFrames(
+                                      fixframes.map((i) =>
+                                        i.id === fx.id ? { ...i, d59aWidthQty: v, d59aQty: 0, d52Qty: 0 } : i
+                                      )
+                                    ),
+                                },
+                              ];
+                            })().map((cnt, cIdx) => (
+                              <div key={cIdx} className="text-center">
+                                <div className="text-[9px] text-slate-400 truncate">{cnt.label}</div>
+                                <div className="flex items-center justify-center gap-2 mt-0.5 font-mono text-xs">
+                                  <button
+                                    type="button"
+                                    onClick={() => cnt.set(Math.max(0, cnt.val - 1))}
+                                    className="boss-flat-btn text-[#F5B738] font-black px-1 cursor-pointer"
+                                  >
+                                    -
+                                  </button>
+                                  <span className="font-bold text-white tabular-nums">{cnt.val}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => cnt.set(cnt.val + 1)}
+                                    className="boss-flat-btn text-[#F5B738] font-black px-1 cursor-pointer"
+                                  >
+                                    +
+                                  </button>
+                                </div>
                               </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="flex items-center justify-between px-3 py-1.5 rounded-lg bg-[#0C0F14] border border-slate-800">
+                            <span className="text-[11px] font-semibold text-slate-300">
+                              D52 (Pcs)
+                            </span>
+                            <div className="flex items-center justify-center gap-3 font-mono text-xs">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateFn(
+                                    currentList.map((i) =>
+                                      i.id === item.id
+                                        ? {
+                                            ...i,
+                                            d59Qty: 0,
+                                            d59aQty: 0,
+                                            d52Qty: Math.max(0, item.d52Qty - 1),
+                                          }
+                                        : i
+                                    ) as any
+                                  )
+                                }
+                                className="boss-flat-btn text-[#F5B738] font-black px-1.5 cursor-pointer"
+                              >
+                                -
+                              </button>
+                              <span className="font-bold text-white tabular-nums min-w-[16px] text-center">
+                                {item.d52Qty}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateFn(
+                                    currentList.map((i) =>
+                                      i.id === item.id
+                                        ? {
+                                            ...i,
+                                            d59Qty: 0,
+                                            d59aQty: 0,
+                                            d52Qty: item.d52Qty + 1,
+                                          }
+                                        : i
+                                    ) as any
+                                  )
+                                }
+                                className="boss-flat-btn text-[#F5B738] font-black px-1.5 cursor-pointer"
+                              >
+                                +
+                              </button>
                             </div>
-                          ))}
-                        </div>
+                          </div>
+                        )}
 
                         {/* Width, Height, Qty — 3 Columns Side-by-Side */}
                         <div className="grid grid-cols-3 gap-2">
@@ -4500,19 +5208,16 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                             <label className="block text-[10px] text-slate-400 mb-0.5 truncate">
                               Width ({unitLabel(measurementUnit)})
                             </label>
-                            <input
-                              type="text"
-                              defaultValue={formatDimValueOnly(item.width, measurementUnit)}
-                              onBlur={(e) => {
-                                const parsed = parseDimToInches(e.target.value, measurementUnit);
-                                if (parsed > 0) {
-                                  updateFn(
-                                    currentList.map((i) =>
-                                      i.id === item.id ? { ...i, width: parsed } : i
-                                    ) as any
-                                  );
-                                }
-                              }}
+                            <DimensionInput
+                              inches={item.width}
+                              unit={measurementUnit}
+                              onCommitInches={(parsed) =>
+                                updateFn(
+                                  currentList.map((i) =>
+                                    i.id === item.id ? { ...i, width: parsed } : i
+                                  ) as any
+                                )
+                              }
                               className="w-full px-2.5 py-1.5 rounded-lg bg-[#0C0F14] border border-slate-700 text-xs sm:text-sm font-mono font-semibold text-white"
                             />
                           </div>
@@ -4520,19 +5225,16 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                             <label className="block text-[10px] text-slate-400 mb-0.5 truncate">
                               Height ({unitLabel(measurementUnit)})
                             </label>
-                            <input
-                              type="text"
-                              defaultValue={formatDimValueOnly(item.height, measurementUnit)}
-                              onBlur={(e) => {
-                                const parsed = parseDimToInches(e.target.value, measurementUnit);
-                                if (parsed > 0) {
-                                  updateFn(
-                                    currentList.map((i) =>
-                                      i.id === item.id ? { ...i, height: parsed } : i
-                                    ) as any
-                                  );
-                                }
-                              }}
+                            <DimensionInput
+                              inches={item.height}
+                              unit={measurementUnit}
+                              onCommitInches={(parsed) =>
+                                updateFn(
+                                  currentList.map((i) =>
+                                    i.id === item.id ? { ...i, height: parsed } : i
+                                  ) as any
+                                )
+                              }
                               className="w-full px-2.5 py-1.5 rounded-lg bg-[#0C0F14] border border-slate-700 text-xs sm:text-sm font-mono font-semibold text-white"
                             />
                           </div>
@@ -4860,18 +5562,16 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                           <label className="block text-[10px] text-slate-400 mb-0.5 truncate">
                             Width ({unitLabel(measurementUnit)})
                           </label>
-                          <input
-                            type="text"
-                            defaultValue={formatDimValueOnly(sd.width, measurementUnit)}
-                            onBlur={(e) => {
-                              const p = parseDimToInches(e.target.value, measurementUnit);
-                              if (p > 0)
-                                onUpdateSlidingDoors(
-                                  slidingDoors.map((i) =>
-                                    i.id === sd.id ? { ...i, width: p } : i
-                                  )
-                                );
-                            }}
+                          <DimensionInput
+                            inches={sd.width}
+                            unit={measurementUnit}
+                            onCommitInches={(p) =>
+                              onUpdateSlidingDoors(
+                                slidingDoors.map((i) =>
+                                  i.id === sd.id ? { ...i, width: p } : i
+                                )
+                              )
+                            }
                             className="w-full px-2.5 py-1.5 rounded-lg bg-[#0C0F14] border border-slate-700 text-xs sm:text-sm font-mono font-semibold text-white"
                           />
                         </div>
@@ -4879,18 +5579,16 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                           <label className="block text-[10px] text-slate-400 mb-0.5 truncate">
                             Height ({unitLabel(measurementUnit)})
                           </label>
-                          <input
-                            type="text"
-                            defaultValue={formatDimValueOnly(sd.height, measurementUnit)}
-                            onBlur={(e) => {
-                              const p = parseDimToInches(e.target.value, measurementUnit);
-                              if (p > 0)
-                                onUpdateSlidingDoors(
-                                  slidingDoors.map((i) =>
-                                    i.id === sd.id ? { ...i, height: p } : i
-                                  )
-                                );
-                            }}
+                          <DimensionInput
+                            inches={sd.height}
+                            unit={measurementUnit}
+                            onCommitInches={(p) =>
+                              onUpdateSlidingDoors(
+                                slidingDoors.map((i) =>
+                                  i.id === sd.id ? { ...i, height: p } : i
+                                )
+                              )
+                            }
                             className="w-full px-2.5 py-1.5 rounded-lg bg-[#0C0F14] border border-slate-700 text-xs sm:text-sm font-mono font-semibold text-white"
                           />
                         </div>
@@ -5955,7 +6653,23 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                 <button
                   type="button"
                   onClick={() => {
-                    const summary = `${windows.length} Win${dgWindows.length > 0 ? `, ${dgWindows.length} DG.Win` : ''}, ${doors.length} Doors, ${fixframes.length} Fix`;
+                    const summaryParts: string[] = [
+                      `${windows.length} Win`,
+                      ...(dgWindows.length > 0 ? [`${dgWindows.length} DG.Win`] : []),
+                      `${doors.length} Doors`,
+                      `${fixframes.length} Fix`,
+                      ...(openableWindows.length > 0 ? [`${openableWindows.length} Open`] : []),
+                      ...(slidingDoors.length > 0 ? [`${slidingDoors.length} Slide`] : []),
+                      ...(projectExtras.length > 0 ? [`${projectExtras.length} Extra`] : []),
+                    ];
+                    const summary = summaryParts.join(', ');
+                    const glassTypeStr =
+                      ctxGlassMode === 'ON'
+                        ? ctxGlassGauge === 'DG'
+                          ? `DG ${ctxGlassColor}`
+                          : `${ctxGlassGauge}mm ${ctxGlassColor}`
+                        : 'OFF';
+                    const extrasJsonStr = JSON.stringify(projectExtras);
                     onSaveQuotationHistory({
                       id: Date.now(),
                       timestamp: new Date().toLocaleString('en-GB'),
@@ -5963,8 +6677,18 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                       customerName,
                       customerPhone,
                       gauge: normalizeGauge(ctxGauge),
+                      ctxGaugeMode,
                       color: normalizeOfficialColor(ctxColor),
                       frameType: ctxFrameType,
+                      glassType: glassTypeStr,
+                      ctxGlassMode,
+                      ctxGlassGauge,
+                      ctxGlassColor,
+                      glassFittingOption,
+                      unit: measurementUnit,
+                      discount: markupPct,
+                      hardwareRate,
+                      quoteNumber: quoteRefNumber,
                       grandTotal: activeQuote.grandTotal,
                       alumTotal: activeQuote.alumWithMarkup,
                       hardwareTotal: activeQuote.hardwareTotal,
@@ -5979,7 +6703,27 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                       fixframesJson: JSON.stringify(fixframes),
                       openableWindowsJson: JSON.stringify(openableWindows),
                       slidingDoorsJson: JSON.stringify(slidingDoors),
-                      projectExtrasJson: JSON.stringify(projectExtras),
+                      projectExtrasJson: extrasJsonStr,
+                      extraPiecesJson: extrasJsonStr,
+                      customRatesJson: JSON.stringify(rates),
+                      glassRatesJson: JSON.stringify(glassRates),
+                      customSectionsJson: JSON.stringify(customSections),
+                      hiddenSectionsJson: JSON.stringify(hiddenSections),
+                      letterheadConfigJson: JSON.stringify({
+                        customLetterheadBgUrl: isCustomLetterhead ? letterheadBgUrl : '',
+                        sheetConfig: {
+                          headerStyle: layoutConfig.headerStyle,
+                          showLetterheadBackground: layoutConfig.showLetterheadBackground,
+                          backgroundFitStyle: layoutConfig.backgroundFitStyle,
+                          keepFullLetterheadProportions:
+                            layoutConfig.keepFullLetterheadProportions,
+                          topHeaderOffset: layoutConfig.topHeaderOffset,
+                          backgroundDarkness: layoutConfig.backgroundDarkness,
+                          contentRowSpacing: layoutConfig.contentRowSpacing,
+                          letterheadBrightness: layoutConfig.letterheadBrightness,
+                          letterheadOpacity: layoutConfig.letterheadOpacity,
+                        },
+                      }),
                     });
                   }}
                   className="boss-flat-btn w-8 h-8 rounded-lg bg-[#1C222B] border border-slate-700 hover:border-[#F5B738] text-[#F5B738] flex items-center justify-center cursor-pointer shrink-0"
@@ -6095,8 +6839,11 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                         showLetterheadBackground: true,
                         headerStyle: 'USE_PIC_HEADER',
                         topHeaderOffset: 16,
-                        backgroundDarkness: 25,
+                        backgroundDarkness: 0,
+                        letterheadOpacity: 1,
+                        watermarkOpacity: 100,
                         backgroundFitStyle: 'FILL',
+                        keepFullLetterheadProportions: false,
                       })
                     }
                     className={`text-xs font-bold transition-colors cursor-pointer ${
@@ -6279,6 +7026,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                           onUpdateLayoutConfig?.({
                             ...layoutConfig,
                             backgroundFitStyle: mode,
+                            keepFullLetterheadProportions: mode === 'FIT',
                           })
                         }
                         className={`px-3 py-1 rounded-lg text-xs font-bold capitalize transition-all cursor-pointer ${
@@ -6336,52 +7084,116 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
               {/* 4 Golden Sliders (Exact Match to Screenshot) */}
               <div className="space-y-3 pt-2">
                 {/* 1. Top Header Offset */}
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between text-xs">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs gap-2">
                     <span className="text-slate-300 font-medium">Top Header Offset:</span>
-                    <span className="text-[#F5B738] font-mono font-bold">
-                      {layoutConfig.topHeaderOffset ?? 26} dp
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateLayoutConfig?.({
+                            ...layoutConfig,
+                            topHeaderOffset: Math.max(0, (layoutConfig.topHeaderOffset ?? 0) - 5),
+                          })
+                        }
+                        className="boss-flat-btn w-6 h-6 rounded bg-[#141A24] border border-slate-700 hover:border-[#F5B738] text-slate-200 font-bold flex items-center justify-center cursor-pointer"
+                        aria-label="Decrease Top Header Offset"
+                      >
+                        -
+                      </button>
+                      <span className="text-[#F5B738] font-mono font-bold min-w-[46px] text-center">
+                        {layoutConfig.topHeaderOffset ?? 0} dp
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateLayoutConfig?.({
+                            ...layoutConfig,
+                            topHeaderOffset: Math.min(160, (layoutConfig.topHeaderOffset ?? 0) + 5),
+                          })
+                        }
+                        className="boss-flat-btn w-6 h-6 rounded bg-[#141A24] border border-slate-700 hover:border-[#F5B738] text-slate-200 font-bold flex items-center justify-center cursor-pointer"
+                        aria-label="Increase Top Header Offset"
+                      >
+                        +
+                      </button>
+                    </div>
                   </div>
                   <input
                     type="range"
                     min={0}
-                    max={120}
+                    max={160}
                     step={1}
-                    value={layoutConfig.topHeaderOffset ?? 26}
-                    onChange={(e) =>
+                    value={layoutConfig.topHeaderOffset ?? 0}
+                    onChange={(e) => {
+                      const nextVal = Math.max(0, Math.min(160, Number(e.target.value) || 0));
                       onUpdateLayoutConfig?.({
                         ...layoutConfig,
-                        topHeaderOffset: parseInt(e.target.value, 10) || 0,
-                      })
-                    }
-                    className="w-full accent-[#F5B738] bg-slate-800 h-2 rounded-lg cursor-pointer"
+                        topHeaderOffset: nextVal,
+                      });
+                    }}
+                    className="w-full accent-[#F5B738] bg-slate-800 h-2.5 rounded-lg cursor-pointer touch-pan-y"
                   />
                 </div>
 
                 {/* 2. Background Darkness (Contrast) */}
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between text-xs">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs gap-2">
                     <span className="text-slate-300 font-medium">
                       Background Darkness (Contrast):
                     </span>
-                    <span className="text-[#F5B738] font-mono font-bold">
-                      {layoutConfig.backgroundDarkness ?? 32}%
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateLayoutConfig?.({
+                            ...layoutConfig,
+                            backgroundDarkness: Math.max(
+                              0,
+                              (layoutConfig.backgroundDarkness ?? 0) - 5
+                            ),
+                          })
+                        }
+                        className="boss-flat-btn w-6 h-6 rounded bg-[#141A24] border border-slate-700 hover:border-[#F5B738] text-slate-200 font-bold flex items-center justify-center cursor-pointer"
+                        aria-label="Decrease Background Darkness"
+                      >
+                        -
+                      </button>
+                      <span className="text-[#F5B738] font-mono font-bold min-w-[42px] text-center">
+                        {layoutConfig.backgroundDarkness ?? 0}%
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateLayoutConfig?.({
+                            ...layoutConfig,
+                            backgroundDarkness: Math.min(
+                              85,
+                              (layoutConfig.backgroundDarkness ?? 0) + 5
+                            ),
+                          })
+                        }
+                        className="boss-flat-btn w-6 h-6 rounded bg-[#141A24] border border-slate-700 hover:border-[#F5B738] text-slate-200 font-bold flex items-center justify-center cursor-pointer"
+                        aria-label="Increase Background Darkness"
+                      >
+                        +
+                      </button>
+                    </div>
                   </div>
                   <input
                     type="range"
                     min={0}
                     max={85}
                     step={1}
-                    value={layoutConfig.backgroundDarkness ?? 32}
-                    onChange={(e) =>
+                    value={layoutConfig.backgroundDarkness ?? 0}
+                    onChange={(e) => {
+                      const nextVal = Math.max(0, Math.min(85, Number(e.target.value) || 0));
                       onUpdateLayoutConfig?.({
                         ...layoutConfig,
-                        backgroundDarkness: parseInt(e.target.value, 10) || 0,
-                      })
-                    }
-                    className="w-full accent-[#F5B738] bg-slate-800 h-2 rounded-lg cursor-pointer"
+                        backgroundDarkness: nextVal,
+                      });
+                    }}
+                    className="w-full accent-[#F5B738] bg-slate-800 h-2.5 rounded-lg cursor-pointer touch-pan-y"
                   />
                 </div>
 
@@ -6462,27 +7274,62 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                   />
                 </div>
 
-                {/* 5. Header & Details Row Spacing */}
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between text-xs">
+                {/* 5. Header & Details Row Spacing (Full 0-150 px range, zero 12px cap) */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs gap-2">
                     <span className="text-slate-300 font-medium">Header & Details Gap:</span>
-                    <span className="text-[#F5B738] font-mono font-bold">
-                      {layoutConfig.contentRowSpacing ?? 10} px
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateLayoutConfig?.({
+                            ...layoutConfig,
+                            contentRowSpacing: Math.max(
+                              0,
+                              (layoutConfig.contentRowSpacing ?? 10) - 5
+                            ),
+                          })
+                        }
+                        className="boss-flat-btn w-6 h-6 rounded bg-[#141A24] border border-slate-700 hover:border-[#F5B738] text-slate-200 font-bold flex items-center justify-center cursor-pointer"
+                        aria-label="Decrease Header & Details Gap"
+                      >
+                        -
+                      </button>
+                      <span className="text-[#F5B738] font-mono font-bold min-w-[44px] text-center">
+                        {layoutConfig.contentRowSpacing ?? 10} px
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateLayoutConfig?.({
+                            ...layoutConfig,
+                            contentRowSpacing: Math.min(
+                              150,
+                              (layoutConfig.contentRowSpacing ?? 10) + 5
+                            ),
+                          })
+                        }
+                        className="boss-flat-btn w-6 h-6 rounded bg-[#141A24] border border-slate-700 hover:border-[#F5B738] text-slate-200 font-bold flex items-center justify-center cursor-pointer"
+                        aria-label="Increase Header & Details Gap"
+                      >
+                        +
+                      </button>
+                    </div>
                   </div>
                   <input
                     type="range"
-                    min={2}
-                    max={36}
+                    min={0}
+                    max={150}
                     step={1}
                     value={layoutConfig.contentRowSpacing ?? 10}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextGap = Math.max(0, Math.min(150, Number(e.target.value) || 0));
                       onUpdateLayoutConfig?.({
                         ...layoutConfig,
-                        contentRowSpacing: parseInt(e.target.value, 10) || 10,
-                      })
-                    }
-                    className="w-full accent-[#F5B738] bg-slate-800 h-2 rounded-lg cursor-pointer"
+                        contentRowSpacing: nextGap,
+                      });
+                    }}
+                    className="w-full accent-[#F5B738] bg-slate-800 h-2.5 rounded-lg cursor-pointer touch-pan-y"
                   />
                 </div>
               </div>
@@ -6492,28 +7339,28 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                 <span className="text-xs text-slate-300 font-medium">
                   Keep Full Letterhead Proportions:
                 </span>
-                <div
-                  onClick={() =>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={Boolean(layoutConfig.keepFullLetterheadProportions)}
+                  onClick={() => {
+                    const nextKeep = !Boolean(layoutConfig.keepFullLetterheadProportions);
                     onUpdateLayoutConfig?.({
                       ...layoutConfig,
-                      keepFullLetterheadProportions:
-                        layoutConfig.keepFullLetterheadProportions === false ? true : false,
-                    })
-                  }
-                  className={`w-11 h-6 rounded-full flex items-center p-0.5 transition-colors cursor-pointer select-none ${
-                    layoutConfig.keepFullLetterheadProportions !== false
-                      ? 'bg-[#F5B738]'
-                      : 'bg-slate-700'
+                      keepFullLetterheadProportions: nextKeep,
+                      backgroundFitStyle: nextKeep ? 'FIT' : 'FILL',
+                    });
+                  }}
+                  className={`boss-flat-btn w-11 h-6 rounded-full flex items-center p-0.5 transition-colors cursor-pointer select-none ${
+                    layoutConfig.keepFullLetterheadProportions ? 'bg-[#F5B738]' : 'bg-slate-700'
                   }`}
                 >
                   <div
                     className={`w-5 h-5 rounded-full bg-black shadow-md transform transition-transform ${
-                      layoutConfig.keepFullLetterheadProportions !== false
-                        ? 'translate-x-5'
-                        : 'translate-x-0'
+                      layoutConfig.keepFullLetterheadProportions ? 'translate-x-5' : 'translate-x-0'
                     }`}
                   />
-                </div>
+                </button>
               </div>
 
               {/* Footer space cleaned up — Save & Reset controls are compact icon buttons above */}
@@ -6624,60 +7471,42 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
             className="w-full max-w-full py-2 sm:py-3 overflow-auto"
           >
             {(() => {
-              const summaryLineCount =
-                2 +
-                (layoutConfig.showDiscountRow ? 1 : 0) +
-                (layoutConfig.showHardwareRow ? 1 : 0) +
-                activeQuote.glassLines.length +
-                (layoutConfig.showTransportRow && activeQuote.transportRent > 0 ? 1 : 0) +
-                (layoutConfig.showLabourRow && activeQuote.labourCost > 0 ? 1 : 0) +
-                1;
-              const totalsEstH = 88 + summaryLineCount * 22;
-              const maxBodyH = 1123 - 118 - 46 - 56 - 44; // header + customer bar + footer + padding
-              const maxRowsPerPage = 19;
-              const maxRowsLastPage = Math.max(
-                3,
-                Math.floor((maxBodyH - totalsEstH - 42) / 34)
-              );
+              const hasDomBgPic = Boolean(layoutConfig.showLetterheadBackground && safeLetterheadBgUrl);
+              const isDigitalDomHeader =
+                (layoutConfig.headerStyle || 'USE_PIC_HEADER') === 'DIGITAL_HEADER';
+              const offsetH = Math.max(0, Math.min(160, layoutConfig.topHeaderOffset ?? 0));
+              const rowGapPx = Math.max(0, Math.min(150, layoutConfig.contentRowSpacing ?? 10));
 
-              const allRows = activeQuote.aluminiumRows;
-              const domPages: { rows: AluminiumCostRow[]; showTotals: boolean }[] = [];
-              if (allRows.length === 0) {
-                domPages.push({ rows: [], showTotals: true });
-              } else {
-                for (let i = 0; i < allRows.length; i += maxRowsPerPage) {
-                  domPages.push({
-                    rows: allRows.slice(i, i + maxRowsPerPage),
-                    showTotals: false,
-                  });
-                }
-                const lastPage = domPages[domPages.length - 1];
-                if (lastPage.rows.length <= maxRowsLastPage) {
-                  lastPage.showTotals = true;
-                } else {
-                  const carryCount = lastPage.rows.length - maxRowsLastPage;
-                  const kept = lastPage.rows.slice(0, maxRowsLastPage);
-                  const overflow = lastPage.rows.slice(maxRowsLastPage);
-                  if (carryCount > 0 && overflow.length > 0) {
-                    lastPage.rows = kept;
-                    domPages.push({ rows: overflow, showTotals: true });
-                  } else {
-                    domPages.push({ rows: [], showTotals: true });
-                  }
-                }
-              }
-
-              const totalDomPages = domPages.length;
-              const subtleWatermarkOpacity = Math.max(
-                0,
-                Math.min(1, (layoutConfig.watermarkOpacity ?? 7) / 100)
-              );
+              const { summaryLines, pagesPlan } = buildQuotationLayoutPlan(hasDomBgPic);
+              const totalDomPages = pagesPlan.length;
+              const isLightDomPaper = letterheadImageIsLight;
+              const domObjectFit: 'contain' | 'cover' | 'fill' =
+                layoutConfig.keepFullLetterheadProportions === true ||
+                layoutConfig.backgroundFitStyle === 'FIT'
+                  ? 'contain'
+                  : layoutConfig.backgroundFitStyle === 'CROP'
+                  ? 'cover'
+                  : 'fill';
 
               return (
                 <div className="flex flex-col items-center gap-4 mx-auto">
-                  {domPages.map((pg, pageIdx) => (
+                  {pagesPlan.map((blocks, pageIdx) => {
+                    const isLastDomPage = pageIdx === totalDomPages - 1;
+                    // Group contiguous ITEM_ROW and ALUM_ROW blocks into crisp aligned tables matching Canvas/Print 100%
+                    const itemRowsOnPage = blocks
+                      .filter((b): b is { kind: 'ITEM_ROW'; item: { col1: string; col2: string; col3: string } } => b.kind === 'ITEM_ROW')
+                      .map((b) => b.item);
+                    const hasItemsHeader = blocks.some((b) => b.kind === 'ITEMS_HEADER');
+                    const alumRowsOnPage = blocks
+                      .filter((b): b is { kind: 'ALUM_ROW'; row: AluminiumCostRow } => b.kind === 'ALUM_ROW')
+                      .map((b) => b.row);
+                    const hasAlumHeader = blocks.some((b) => b.kind === 'ALUM_HEADER');
+                    const hasTotalsOnPage = blocks.some((b) => b.kind === 'TOTALS_CARD');
+
+                    return (
                     <div
                       key={pageIdx}
+                      data-boss-quote-page={pageIdx + 1}
                       className="boss-a4-scale-outer relative mx-auto shrink-0 overflow-hidden rounded-2xl shadow-2xl"
                       style={{
                         width: `${Math.round(794 * effectiveA4Scale)}px`,
@@ -6686,7 +7515,11 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                     >
                       <div
                         id={pageIdx === 0 ? 'boss-official-a4-quotation-sheet' : undefined}
-                        className="relative overflow-hidden rounded-2xl border-2 border-[#F5B738] flex flex-col justify-between text-white"
+                        className={`boss-quote-sheet relative overflow-hidden rounded-2xl border-2 flex flex-col justify-between ${
+                          isLightDomPaper
+                            ? 'border-[#B45309]/80 text-[#0f172a]'
+                            : 'border-[#F5B738] text-white'
+                        }`}
                         style={{
                           width: '794px',
                           height: '1123px',
@@ -6694,16 +7527,20 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                           transformOrigin: 'top left',
                           aspectRatio: '210 / 297',
                           padding: 0,
-                          backgroundColor: '#0B132B',
+                          backgroundColor: hasDomBgPic
+                            ? isLightDomPaper
+                              ? '#FFFFFF'
+                              : 'transparent'
+                            : '#0B132B',
                         }}
                       >
-                        {/* Full-Bleed Luxury Letterhead Frame with Brightness, Opacity, Fit Style & Contrast Overlay */}
-                        {layoutConfig.showLetterheadBackground && safeLetterheadBgUrl && (
+                        {/* Full-Bleed Luxury Letterhead Frame with Brightness, Opacity, Fit Style & Proportions Toggle */}
+                        {hasDomBgPic && (
                           <div
                             className="pointer-events-none select-none absolute inset-0 z-0 overflow-hidden"
                             style={{
-                              filter: `brightness(${layoutConfig.letterheadBrightness ?? 1.15})`,
-                              opacity: layoutConfig.letterheadOpacity ?? 1,
+                              filter: `brightness(${layoutConfig.letterheadBrightness ?? 1.05})`,
+                              opacity: Math.max(0, Math.min(1, layoutConfig.letterheadOpacity ?? 1)),
                             }}
                           >
                             <img
@@ -6721,43 +7558,59 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                               alt="Official Letterhead Frame"
                               className="w-full h-full pointer-events-none"
                               style={{
-                                objectFit:
-                                  (layoutConfig.backgroundFitStyle || 'FILL') === 'FILL'
-                                    ? 'fill'
-                                    : layoutConfig.backgroundFitStyle === 'CROP'
-                                    ? 'cover'
-                                    : 'contain',
-                              }}
-                            />
-                            {/* Background Darkness / Contrast Overlay */}
-                            <div
-                              className="absolute inset-0 pointer-events-none"
-                              style={{
-                                backgroundColor: `rgba(5, 7, 11, ${(layoutConfig.backgroundDarkness ?? 32) / 100})`,
+                                objectFit: domObjectFit,
+                                objectPosition: 'center center',
                               }}
                             />
                           </div>
                         )}
 
+                        {/* Universal Background Darkness / Contrast Overlay (Works in BOTH Digital Header & Picture Background modes) */}
+                        {(layoutConfig.backgroundDarkness ?? 0) > 0 && (
+                          <div
+                            className="pointer-events-none select-none absolute inset-0 z-[2] transition-opacity duration-150"
+                            style={{
+                              backgroundColor: '#020306',
+                              opacity: Math.max(
+                                0,
+                                Math.min(0.85, (layoutConfig.backgroundDarkness ?? 0) / 100)
+                              ),
+                            }}
+                          />
+                        )}
+
                         <div
-                          className="relative z-10 flex-1 flex flex-col justify-between h-full"
+                          className="boss-quote-content relative z-10 flex-1 flex flex-col justify-between h-full min-h-0 bg-transparent"
                           style={{
-                            paddingTop: `${14 + (layoutConfig.topHeaderOffset ?? 0)}px`,
+                            paddingTop: `${14 + offsetH}px`,
                             paddingLeft: `${layoutConfig.innerFrameMargin ?? 16}px`,
                             paddingRight: `${layoutConfig.innerFrameMargin ?? 16}px`,
                             paddingBottom: '12px',
+                            background: 'transparent',
+                            backgroundColor: 'transparent',
                           }}
                         >
                           {/* Top Content Group */}
                           <div
-                            className="w-full flex flex-col"
-                            style={{
-                              gap: `${Math.min(12, layoutConfig.contentRowSpacing ?? 10)}px`,
-                            }}
+                            className="w-full flex flex-col bg-transparent"
+                            style={{ background: 'transparent', backgroundColor: 'transparent' }}
                           >
-                            {/* Clean Fixed-Height Non-Overlapping Top Letterhead Banner (Rendered only when DIGITAL_HEADER) */}
-                            {(layoutConfig.headerStyle || 'USE_PIC_HEADER') === 'DIGITAL_HEADER' && (
-                              <div className="bg-[#0B101A]/95 rounded-xl px-3.5 py-2.5 border-b-2 border-[#F5B738]/75 grid grid-cols-[minmax(0,1.25fr)_minmax(0,0.95fr)] items-center gap-3 min-h-[96px]">
+                            {/* Clean Fixed-Height Non-Overlapping Top Letterhead Banner (Rendered when DIGITAL_HEADER or no picture background) */}
+                            {(isDigitalDomHeader || !hasDomBgPic) && (
+                              <div
+                                style={
+                                  hasDomBgPic
+                                    ? { background: 'transparent', backgroundColor: 'transparent' }
+                                    : undefined
+                                }
+                                className={`boss-quote-surface rounded-xl px-3.5 py-2 border-b-2 grid grid-cols-[minmax(0,1.25fr)_minmax(0,0.95fr)] items-center gap-3 min-h-[88px] ${
+                                  hasDomBgPic
+                                    ? isLightDomPaper
+                                      ? 'bg-transparent border-[#B45309]/60 text-[#0f172a]'
+                                      : 'bg-transparent border-[#F5B738]/70 text-white'
+                                    : 'bg-[#0B101A]/95 border-[#F5B738]/75 text-white'
+                                }`}
+                              >
                                 <div className="flex items-center gap-3 min-w-0">
                                   <div className="w-14 h-14 rounded-full aspect-square bg-[#0C0F14] border-2 border-[#F5B738] p-0.5 flex items-center justify-center shadow-md shrink-0 overflow-hidden">
                                     <img
@@ -6768,13 +7621,25 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                                     />
                                   </div>
                                   <div className="min-w-0">
-                                    <h2 className="text-lg font-black text-[#F5B738] tracking-wide truncate">
+                                    <h2
+                                      className={`text-lg font-black tracking-wide truncate ${
+                                        isLightDomPaper ? 'text-[#92400E]' : 'text-[#F5B738]'
+                                      }`}
+                                    >
                                       {companyName || 'BOSS ALUMINIUM & GLASS'}
                                     </h2>
-                                    <p className="text-[11px] text-amber-100 font-semibold truncate">
+                                    <p
+                                      className={`text-[11px] font-semibold truncate ${
+                                        isLightDomPaper ? 'text-[#78350F]' : 'text-amber-100'
+                                      }`}
+                                    >
                                       {companyTagline}
                                     </p>
-                                    <p className="text-[10.5px] text-slate-200 line-clamp-2 leading-snug">
+                                    <p
+                                      className={`text-[10.5px] line-clamp-2 leading-snug ${
+                                        isLightDomPaper ? 'text-slate-700' : 'text-slate-200'
+                                      }`}
+                                    >
                                       Phone: {companyPhone} · Factory: {companyAddress}
                                       {companyNtn?.trim() ? ` · NTN: ${companyNtn.trim()}` : ''}
                                     </p>
@@ -6783,53 +7648,199 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
 
                                 <div className="text-right font-mono text-[11px] space-y-1 min-w-0">
                                   <div className="flex items-center justify-end gap-1.5 flex-wrap">
-                                    <span className="text-[#F5B738] font-black text-sm">
+                                    <span
+                                      className={`font-black text-sm ${
+                                        isLightDomPaper ? 'text-[#92400E]' : 'text-[#F5B738]'
+                                      }`}
+                                    >
                                       OFFICIAL QUOTATION
                                     </span>
-                                    <span className="px-2 py-0.5 rounded bg-slate-800 border border-[#F5B738]/50 text-[#FDE68A] font-bold text-[10px]">
+                                    <span
+                                      className={`px-2 py-0.5 rounded border font-bold text-[10px] ${
+                                        isLightDomPaper
+                                          ? 'bg-amber-100/80 border-[#B45309]/50 text-[#92400E]'
+                                          : 'bg-slate-800/80 border-[#F5B738]/50 text-[#FDE68A]'
+                                      }`}
+                                    >
                                       Page {pageIdx + 1} of {totalDomPages}
                                     </span>
                                   </div>
                                   <div className="flex items-center justify-end gap-1.5 flex-wrap">
                                     {rateListEffectiveDate && (
-                                      <span className="px-2 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/50 text-emerald-300 font-bold text-[10px]">
+                                      <span
+                                        className={`px-2 py-0.5 rounded border font-bold text-[10px] ${
+                                          isLightDomPaper
+                                            ? 'bg-emerald-100/80 border-emerald-600/40 text-emerald-800'
+                                            : 'bg-emerald-950/90 border-emerald-500/50 text-emerald-300'
+                                        }`}
+                                      >
                                         Rates W.E.F: {rateListEffectiveDate}
                                       </span>
                                     )}
-                                    <span className="px-2 py-0.5 rounded bg-[#0C1017] border border-amber-500/40 text-slate-200 font-semibold text-[10px]">
+                                    <span
+                                      className={`px-2 py-0.5 rounded border font-semibold text-[10px] ${
+                                        isLightDomPaper
+                                          ? 'bg-white/70 border-slate-400/60 text-slate-800'
+                                          : 'bg-[#0C1017]/80 border-amber-500/40 text-slate-200'
+                                      }`}
+                                    >
                                       Date: {new Date().toLocaleDateString('en-GB')}
                                     </span>
-                                    <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-[#F5B738] font-black text-[10px]">
+                                    <span
+                                      className={`px-2 py-0.5 rounded border font-black text-[10px] ${
+                                        isLightDomPaper
+                                          ? 'bg-amber-100/90 border-[#B45309]/40 text-[#92400E]'
+                                          : 'bg-amber-500/20 border-amber-500/40 text-[#F5B738]'
+                                      }`}
+                                    >
                                       {quoteRefNumber}
                                     </span>
-                                  </div>
-                                  <div className="text-[10.5px] text-slate-200 truncate">
-                                    Customer: <strong className="text-white">{customerName || 'Valued Client'}</strong>
-                                    {customerPhone ? ` (${customerPhone})` : ''}
                                   </div>
                                 </div>
                               </div>
                             )}
 
-                            {/* Customer & Spec Details Bar */}
-                            <div className="px-3 py-2 rounded-lg bg-[#0C0F14]/90 border border-slate-700/80 flex items-center justify-between gap-2 text-[11px]">
-                              <div className="truncate">
-                                <span className="text-slate-300">Customer:</span>{' '}
-                                <strong className="text-white">
+                            {/* Customer & Spec Details Bar — 100% transparent so letterhead shows clearly */}
+                            <div
+                              style={{
+                                marginTop: `${rowGapPx}px`,
+                                marginBottom: '7px',
+                                background: 'transparent',
+                                backgroundColor: 'transparent',
+                              }}
+                              className={`boss-quote-surface px-3 py-1 rounded-lg border flex items-center justify-between gap-2 text-[10.5px] bg-transparent ${
+                                isLightDomPaper
+                                  ? 'border-[#B45309]/40 text-[#0f172a]'
+                                  : 'border-[#D4AF37]/35 text-white'
+                              }`}
+                            >
+                              <div className="truncate bg-transparent" style={{ background: 'transparent', backgroundColor: 'transparent' }}>
+                                <span className={isLightDomPaper ? 'text-slate-700' : 'text-slate-300'}>
+                                  Customer:
+                                </span>{' '}
+                                <strong className={isLightDomPaper ? 'text-[#0f172a]' : 'text-white'}>
                                   {customerName || 'Valued Client'}
                                 </strong>{' '}
                                 {customerPhone && `(${customerPhone})`}
                               </div>
-                              <div className="font-mono text-amber-300 shrink-0">
+                              <div
+                                style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                className={`boss-quote-accent font-mono font-semibold shrink-0 bg-transparent ${
+                                  isLightDomPaper ? 'text-[#92400E]' : 'text-amber-300'
+                                }`}
+                              >
                                 Color: {normalizeOfficialColor(ctxColor)} · Gauge:{' '}
                                 {formatGaugeLabel(ctxGauge)} · Frame: {ctxFrameType}
                               </div>
                             </div>
 
-                            {/* Fixed-Width Aligned Cost Breakdown Table */}
-                            {(pg.rows.length > 0 || pageIdx === 0) && (
-                              <div className="w-full border border-slate-700/85 rounded-xl overflow-hidden bg-[#0C0F14]/90">
-                                <table className="w-full table-fixed border-collapse text-left text-[11px]">
+                            {/* Section 1: Project Items & Measurements (matches Print/PNG/Share 100%, 0% fill) */}
+                            {(hasItemsHeader || itemRowsOnPage.length > 0) && (
+                              <div
+                                style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                className={`boss-quote-surface w-full border rounded-lg overflow-hidden bg-transparent mb-[6px] ${
+                                  isLightDomPaper
+                                    ? 'border-[#111827]/25'
+                                    : 'border-[#D4AF37]/30'
+                                }`}
+                              >
+                                <table
+                                  style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                  className="boss-quote-table w-full table-fixed border-collapse text-left text-[9.5px] bg-transparent"
+                                >
+                                  <colgroup>
+                                    <col style={{ width: '35%' }} />
+                                    <col style={{ width: '50%' }} />
+                                    <col style={{ width: '15%' }} />
+                                  </colgroup>
+                                  {hasItemsHeader && (
+                                    <thead
+                                      style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                      className={`bg-transparent ${
+                                        isLightDomPaper ? 'text-[#92400E]' : 'text-[#F5B738]'
+                                      }`}
+                                    >
+                                      <tr
+                                        className="h-[23px] bg-transparent"
+                                        style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                      >
+                                        <th
+                                          colSpan={2}
+                                          style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                          className={`px-2.5 font-bold border-b bg-transparent ${
+                                            isLightDomPaper ? 'border-[#111827]/20' : 'border-[#D4AF37]/25'
+                                          }`}
+                                        >
+                                          PROJECT ITEMS &amp; MEASUREMENTS ({activeQuote.totalUnits} Units)
+                                        </th>
+                                        <th
+                                          style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                          className={`px-2.5 text-right font-mono font-bold border-b bg-transparent ${
+                                            isLightDomPaper ? 'border-[#111827]/20' : 'border-[#D4AF37]/25'
+                                          }`}
+                                        >
+                                          SPECIFICATIONS &amp; QTY
+                                        </th>
+                                      </tr>
+                                    </thead>
+                                  )}
+                                  <tbody
+                                    className="bg-transparent"
+                                    style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                  >
+                                    {itemRowsOnPage.map((it, idx) => (
+                                      <tr
+                                        key={idx}
+                                        style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                        className={`h-[22px] bg-transparent border-b last:border-b-0 ${
+                                          isLightDomPaper ? 'border-[#111827]/18' : 'border-[#D4AF37]/22'
+                                        }`}
+                                      >
+                                        <td
+                                          style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                          className={`px-2.5 font-semibold truncate bg-transparent ${
+                                            isLightDomPaper ? 'text-[#0f172a]' : 'text-slate-100'
+                                          }`}
+                                        >
+                                          {it.col1}
+                                        </td>
+                                        <td
+                                          style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                          className={`px-2 font-mono truncate bg-transparent ${
+                                            isLightDomPaper ? 'text-[#92400E]' : 'text-[#FDE68A]'
+                                          }`}
+                                        >
+                                          {it.col2}
+                                        </td>
+                                        <td
+                                          style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                          className={`px-2.5 text-right font-mono font-bold bg-transparent ${
+                                            isLightDomPaper ? 'text-[#047857]' : 'text-[#34D399]'
+                                          }`}
+                                        >
+                                          {it.col3}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+
+                            {/* Section 2: 100% Transparent Fixed-Width Aligned Aluminium Cost Breakdown Table */}
+                            {(hasAlumHeader || alumRowsOnPage.length > 0) && (
+                              <div
+                                style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                className={`boss-quote-surface w-full border rounded-lg overflow-hidden bg-transparent mb-[6px] ${
+                                  isLightDomPaper
+                                    ? 'border-[#111827]/25'
+                                    : 'border-[#D4AF37]/30'
+                                }`}
+                              >
+                                <table
+                                  style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                  className="boss-quote-table w-full table-fixed border-collapse text-left text-[10px] bg-transparent"
+                                >
                                   <colgroup>
                                     <col style={{ width: '44%' }} />
                                     <col style={{ width: '10%' }} />
@@ -6837,44 +7848,127 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                                     <col style={{ width: '16%' }} />
                                     <col style={{ width: '18%' }} />
                                   </colgroup>
-                                  <thead className="bg-[#1C222B] text-amber-300">
-                                    <tr>
-                                      <th className="py-2 px-2.5 border-b border-r border-slate-700/80">
-                                        Section / Item
-                                      </th>
-                                      <th className="py-2 px-2 text-center border-b border-r border-slate-700/80">
-                                        Bars
-                                      </th>
-                                      <th className="py-2 px-2 text-center border-b border-r border-slate-700/80">
-                                        Feet
-                                      </th>
-                                      <th className="py-2 px-2.5 text-right border-b border-r border-slate-700/80">
-                                        Rate/ft
-                                      </th>
-                                      <th className="py-2 px-2.5 text-right border-b border-slate-700/80">
-                                        Amount
-                                      </th>
-                                    </tr>
-                                  </thead>
-                                  <tbody className="font-mono">
-                                    {pg.rows.map((row, idx) => (
-                                      <tr key={idx} className="border-b border-slate-800/85 last:border-b-0">
-                                        <td className="py-1.5 px-2.5 text-white font-sans truncate border-r border-slate-800/85">
+                                  {hasAlumHeader && (
+                                    <thead
+                                      style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                      className={`bg-transparent ${
+                                        isLightDomPaper ? 'text-[#92400E]' : 'text-amber-300'
+                                      }`}
+                                    >
+                                      <tr
+                                        className="h-[26px] bg-transparent"
+                                        style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                      >
+                                        <th
+                                          style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                          className={`px-2.5 border-b border-r bg-transparent ${
+                                            isLightDomPaper ? 'border-[#111827]/20' : 'border-[#D4AF37]/25'
+                                          }`}
+                                        >
+                                          Section / Item
+                                        </th>
+                                        <th
+                                          style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                          className={`px-2 text-center border-b border-r bg-transparent ${
+                                            isLightDomPaper ? 'border-[#111827]/20' : 'border-[#D4AF37]/25'
+                                          }`}
+                                        >
+                                          Bars
+                                        </th>
+                                        <th
+                                          style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                          className={`px-2 text-center border-b border-r bg-transparent ${
+                                            isLightDomPaper ? 'border-[#111827]/20' : 'border-[#D4AF37]/25'
+                                          }`}
+                                        >
+                                          Feet
+                                        </th>
+                                        <th
+                                          style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                          className={`px-2.5 text-right border-b border-r bg-transparent ${
+                                            isLightDomPaper ? 'border-[#111827]/20' : 'border-[#D4AF37]/25'
+                                          }`}
+                                        >
+                                          Rate/ft
+                                        </th>
+                                        <th
+                                          style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                          className={`px-2.5 text-right border-b bg-transparent ${
+                                            isLightDomPaper ? 'border-[#111827]/20' : 'border-[#D4AF37]/25'
+                                          }`}
+                                        >
+                                          Amount
+                                        </th>
+                                      </tr>
+                                    </thead>
+                                  )}
+                                  <tbody
+                                    className="font-mono bg-transparent"
+                                    style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                  >
+                                    {alumRowsOnPage.map((row, idx) => (
+                                      <tr
+                                        key={idx}
+                                        style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                        className={`h-[24.5px] bg-transparent border-b last:border-b-0 ${
+                                          isLightDomPaper
+                                            ? 'border-[#111827]/20'
+                                            : 'border-[#D4AF37]/25'
+                                        }`}
+                                      >
+                                        <td
+                                          style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                          className={`px-2.5 font-sans font-semibold truncate border-r bg-transparent ${
+                                            isLightDomPaper
+                                              ? 'text-[#0f172a] border-[#111827]/20'
+                                              : 'text-white border-[#D4AF37]/25'
+                                          }`}
+                                        >
                                           {resolveSectionLabel(row.section)}{' '}
-                                          <span className="text-slate-300 font-mono">
+                                          <span
+                                            className={`font-mono font-normal ${
+                                              isLightDomPaper ? 'text-slate-700' : 'text-slate-300'
+                                            }`}
+                                          >
                                             ({formatGaugeLabel(row.gauge)})
                                           </span>
                                         </td>
-                                        <td className="py-1.5 px-2 text-center text-slate-200 border-r border-slate-800/85">
+                                        <td
+                                          style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                          className={`px-2 text-center border-r bg-transparent ${
+                                            isLightDomPaper
+                                              ? 'text-[#0f172a] border-[#111827]/20'
+                                              : 'text-slate-200 border-[#D4AF37]/25'
+                                          }`}
+                                        >
                                           {row.bars}
                                         </td>
-                                        <td className="py-1.5 px-2 text-center text-slate-200 border-r border-slate-800/85">
+                                        <td
+                                          style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                          className={`px-2 text-center border-r bg-transparent ${
+                                            isLightDomPaper
+                                              ? 'text-[#0f172a] border-[#111827]/20'
+                                              : 'text-slate-200 border-[#D4AF37]/25'
+                                          }`}
+                                        >
                                           {row.totalFt}
                                         </td>
-                                        <td className="py-1.5 px-2.5 text-right text-slate-200 tabular-nums border-r border-slate-800/85">
+                                        <td
+                                          style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                          className={`px-2.5 text-right tabular-nums border-r bg-transparent ${
+                                            isLightDomPaper
+                                              ? 'text-[#0f172a] border-[#111827]/20'
+                                              : 'text-slate-200 border-[#D4AF37]/25'
+                                          }`}
+                                        >
                                           Rs {Math.round(row.ratePerFt).toLocaleString()}
                                         </td>
-                                        <td className="py-1.5 px-2.5 text-right font-bold text-[#F5B738] tabular-nums">
+                                        <td
+                                          style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                          className={`boss-quote-accent px-2.5 text-right font-bold tabular-nums bg-transparent ${
+                                            isLightDomPaper ? 'text-[#92400E]' : 'text-[#F5B738]'
+                                          }`}
+                                        >
                                           Rs {Math.round(row.cost).toLocaleString()}
                                         </td>
                                       </tr>
@@ -6884,110 +7978,130 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                               </div>
                             )}
 
-                            {/* Summary Totals ONLY on the Final Page */}
-                            {pg.showTotals && (
-                              <div className="p-3.5 rounded-xl bg-[#0C0F14]/90 border border-slate-700/85 space-y-1.5 text-xs font-mono">
-                                <div className="flex justify-between">
-                                  <span className="text-slate-300">Aluminium Gross Total:</span>
-                                  <span className="text-white font-bold">
-                                    Rs {Math.round(activeQuote.alumTotal).toLocaleString()}
-                                  </span>
-                                </div>
-                                {layoutConfig.showDiscountRow && (
-                                  <div className="flex justify-between text-emerald-400">
-                                    <span>Discount ({markupPct}%):</span>
-                                    <span className="font-bold">
-                                      - Rs{' '}
-                                      {Math.round(
-                                        Math.max(
-                                          0,
-                                          activeQuote.alumTotal - activeQuote.alumWithMarkup
-                                        )
-                                      ).toLocaleString()}
-                                    </span>
-                                  </div>
+                            {/* Section 3: Summary Totals Card on the Final Page (0% background fill) */}
+                            {hasTotalsOnPage && (
+                              <div
+                                style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                                className={`boss-quote-surface mt-1 px-3 py-2 rounded-xl border space-y-0.5 text-[10.5px] font-mono bg-transparent ${
+                                  isLightDomPaper
+                                    ? 'border-[#B45309]/45 text-[#0f172a]'
+                                    : 'border-[#D4AF37]/35 text-white'
+                                }`}
+                              >
+                                {summaryLines.map((sl, sIdx) =>
+                                  sl.tone === 'grand' ? (
+                                    <div
+                                      key={sIdx}
+                                      className={`boss-quote-accent border-t pt-1 mt-0.5 flex items-center justify-between text-sm font-black ${
+                                        isLightDomPaper
+                                          ? 'border-[#B45309]/60 text-[#92400E]'
+                                          : 'border-[#F5B738]/60 text-[#F5B738]'
+                                      }`}
+                                    >
+                                      <span>{sl.label}</span>
+                                      <span className="tabular-nums">{sl.value}</span>
+                                    </div>
+                                  ) : (
+                                    <div key={sIdx} className="flex justify-between leading-[18px]">
+                                      <span
+                                        className={
+                                          sl.tone === 'green'
+                                            ? isLightDomPaper
+                                              ? 'text-emerald-700'
+                                              : 'text-emerald-400'
+                                            : sl.tone === 'amber'
+                                            ? isLightDomPaper
+                                              ? 'text-[#92400E] font-semibold'
+                                              : 'text-amber-300 font-semibold'
+                                            : isLightDomPaper
+                                            ? 'text-slate-700'
+                                            : 'text-slate-300'
+                                        }
+                                      >
+                                        {sl.label}
+                                      </span>
+                                      <span
+                                        className={`font-bold tabular-nums ${
+                                          sl.tone === 'green'
+                                            ? isLightDomPaper
+                                              ? 'text-emerald-700'
+                                              : 'text-emerald-400'
+                                            : sl.tone === 'amber'
+                                            ? isLightDomPaper
+                                              ? 'text-[#92400E]'
+                                              : 'text-[#F5B738]'
+                                            : isLightDomPaper
+                                            ? 'text-[#0f172a]'
+                                            : 'text-white'
+                                        }`}
+                                      >
+                                        {sl.value}
+                                      </span>
+                                    </div>
+                                  )
                                 )}
-                                <div className="flex justify-between border-t border-slate-800 pt-1">
-                                  <span className="text-amber-300 font-semibold">
-                                    Aluminium Net Total (After Discount):
-                                  </span>
-                                  <span className="text-[#F5B738] font-bold">
-                                    Rs {Math.round(activeQuote.alumWithMarkup).toLocaleString()}
-                                  </span>
-                                </div>
-                                {layoutConfig.showHardwareRow && (
-                                  <div className="flex justify-between">
-                                    <span className="text-slate-300">
-                                      Hardware ({activeQuote.totalUnits} units × Rs {hardwareRate}):
-                                    </span>
-                                    <span className="text-white">
-                                      Rs {Math.round(activeQuote.hardwareTotal).toLocaleString()}
-                                    </span>
-                                  </div>
-                                )}
-                                {activeQuote.glassLines.map((gl, idx) => (
-                                  <div key={idx} className="flex justify-between">
-                                    <span className="text-slate-300">
-                                      {gl.description} ({gl.sqft.toFixed(1)} sq.ft @ Rs {gl.rate}):
-                                    </span>
-                                    <span className="text-white">
-                                      Rs {Math.round(gl.total).toLocaleString()}
-                                    </span>
-                                  </div>
-                                ))}
-                                {layoutConfig.showTransportRow && activeQuote.transportRent > 0 && (
-                                  <div className="flex justify-between">
-                                    <span className="text-slate-300">Transport Rent:</span>
-                                    <span className="text-white">
-                                      Rs {Math.round(activeQuote.transportRent).toLocaleString()}
-                                    </span>
-                                  </div>
-                                )}
-                                {layoutConfig.showLabourRow && activeQuote.labourCost > 0 && (
-                                  <div className="flex justify-between">
-                                    <span className="text-slate-300">Labour / Installation:</span>
-                                    <span className="text-white">
-                                      Rs {Math.round(activeQuote.labourCost).toLocaleString()}
-                                    </span>
-                                  </div>
-                                )}
-                                <div className="border-t border-[#F5B738]/60 pt-2 flex items-center justify-between text-base font-black text-[#F5B738]">
-                                  <span>NET GRAND TOTAL:</span>
-                                  <span className="tabular-nums">
-                                    Rs {Math.round(activeQuote.grandTotal).toLocaleString()}
-                                  </span>
-                                </div>
                               </div>
                             )}
                           </div>
 
-                          {/* Page Footer pinned to bottom */}
-                          <div className="mt-auto pt-2.5 border-t border-[#F5B738]/35 flex items-end justify-between gap-4 text-[10.5px] text-slate-300 bg-[#0B101A]/90 px-2 py-1 rounded">
-                            {pg.showTotals ? (
-                              <>
-                                <div className="max-w-lg">
-                                  <strong className="text-[#F5B738]">Terms & Conditions:</strong>{' '}
-                                  {layoutConfig.quotationFooterTerms}
-                                </div>
-                                <div className="text-right font-semibold text-amber-200 border-t border-amber-400/50 pt-1 shrink-0">
-                                  {layoutConfig.quotationSignatureLabel}
-                                </div>
-                              </>
-                            ) : (
-                              <>
-                                <div className="text-slate-400">
-                                  Continued on Page {pageIdx + 2} of {totalDomPages}...
-                                </div>
-                                <div className="font-mono font-bold text-[#F5B738]">
-                                  Page {pageIdx + 1} of {totalDomPages}
-                                </div>
-                              </>
-                            )}
+                          {/* Page Footer pinned to bottom — includes 2 full blank lines spacing right above Terms & Conditions */}
+                          <div
+                            style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                            className={`boss-quote-surface mt-auto ${
+                              isLastDomPage ? 'pt-[34px]' : 'pt-2'
+                            } bg-transparent`}
+                          >
+                            <div
+                              style={{ background: 'transparent', backgroundColor: 'transparent' }}
+                              className={`boss-quote-surface pt-2 border-t flex items-end justify-between gap-4 text-[10px] px-1 py-0.5 rounded bg-transparent ${
+                                isLightDomPaper
+                                  ? 'border-[#B45309]/45 text-slate-800'
+                                  : 'border-[#F5B738]/35 text-slate-300'
+                              }`}
+                            >
+                              {isLastDomPage ? (
+                                <>
+                                  <div className="max-w-lg">
+                                    <strong
+                                      className={`boss-quote-accent ${
+                                        isLightDomPaper ? 'text-[#92400E]' : 'text-[#F5B738]'
+                                      }`}
+                                    >
+                                      Terms &amp; Conditions:
+                                    </strong>{' '}
+                                    {layoutConfig.quotationFooterTerms}
+                                  </div>
+                                  <div
+                                    className={`boss-quote-accent text-right font-semibold border-t pt-1 shrink-0 ${
+                                      isLightDomPaper
+                                        ? 'text-[#92400E] border-[#B45309]/50'
+                                        : 'text-amber-200 border-amber-400/50'
+                                    }`}
+                                  >
+                                    {layoutConfig.quotationSignatureLabel}
+                                  </div>
+                                </>
+                              ) : (
+                                <>
+                                  <div className={isLightDomPaper ? 'text-slate-700' : 'text-slate-300'}>
+                                    Continued on Page {pageIdx + 2} of {totalDomPages}...
+                                  </div>
+                                  <div
+                                    className={`boss-quote-accent font-mono font-bold ${
+                                      isLightDomPaper ? 'text-[#92400E]' : 'text-[#F5B738]'
+                                    }`}
+                                  >
+                                    Page {pageIdx + 1} of {totalDomPages}
+                                  </div>
+                                </>
+                              )}
+                            </div>
                           </div>
                         </div>
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               );
             })()}
@@ -7067,7 +8181,10 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                     <div className="flex items-center justify-end gap-1.5 pt-0.5">
                       <button
                         type="button"
-                        onClick={() => onRestoreQuotation(item)}
+                        onClick={() => {
+                          if (item.quoteNumber) setQuoteRefNumber(item.quoteNumber);
+                          onRestoreQuotation(item);
+                        }}
                         className="boss-flat-btn w-8 h-8 rounded-lg bg-[#F5B738] hover:bg-amber-400 text-black flex items-center justify-center cursor-pointer"
                         title="Open / Load Quotation"
                         aria-label="Open / Load Quotation"
@@ -8946,14 +10063,37 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                     <Download className="w-4 h-4 shrink-0" />
                     <span>Save Print-Ready A4 PDF</span>
                   </a>
-                  <a
-                    href={printPreviewState.previewImageUrl}
-                    download={printPreviewState.pngFileName}
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const urls =
+                        printPreviewState.previewImageUrls.length > 0
+                          ? printPreviewState.previewImageUrls
+                          : [printPreviewState.previewImageUrl];
+                      const filesToSave = urls.map((dataUrl, idx) =>
+                        dataUrlToFile(
+                          dataUrl,
+                          urls.length > 1
+                            ? `Quotation-Page-${idx + 1}.png`
+                            : printPreviewState.pngFileName
+                        )
+                      );
+                      await downloadFilesSequentially(filesToSave, 420);
+                      showSettingsToast(
+                        urls.length > 1
+                          ? `✅ ${urls.length} separate A4 page images saved!`
+                          : `✅ Picture (PNG) save ho gayi!`
+                      );
+                    }}
                     className="boss-flat-btn w-full py-2 px-3 rounded-lg bg-[#292A2D] hover:bg-[#35373B] border border-slate-700 text-slate-200 font-semibold text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
                   >
                     <ImageIcon className="w-3.5 h-3.5 shrink-0" />
-                    <span>Save Picture (PNG)</span>
-                  </a>
+                    <span>
+                      {printPreviewState.previewImageUrls.length > 1
+                        ? `Save Pictures (${printPreviewState.previewImageUrls.length} Pages PNG)`
+                        : 'Save Picture (PNG)'}
+                    </span>
+                  </button>
                 </div>
               </div>
 

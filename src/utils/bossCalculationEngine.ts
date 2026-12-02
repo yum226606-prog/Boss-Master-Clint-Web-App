@@ -1152,13 +1152,36 @@ export function computeOpenablePieces(
   fFormula: FSectionFormula,
   d59Qty: number = 0,
   d59aQty: number = 0,
-  d52Qty: number = 0
+  d52Qty: number = 0,
+  fixD59Spec?: {
+    d59HeightQty?: number;
+    d59WidthQty?: number;
+    d59aHeightQty?: number;
+    d59aWidthQty?: number;
+  }
 ): CutPiece[] {
   const q = Math.max(1, qty);
   const pieces: CutPiece[] = [];
   const src = kind === 'door' ? 'Door' : kind === 'fix' ? 'Fix Frame' : 'Openable Window';
   const normOuter = normalizeSectionCode(outer);
   const isOuterF = normOuter.endsWith('F') || normOuter.includes('F');
+
+  const fixD59H = kind === 'fix' ? Math.max(0, Number(fixD59Spec?.d59HeightQty ?? 0)) : 0;
+  const fixD59W =
+    kind === 'fix'
+      ? Math.max(
+          0,
+          Number(fixD59Spec?.d59WidthQty !== undefined ? fixD59Spec.d59WidthQty : d59Qty)
+        )
+      : 0;
+  const fixD59aH = kind === 'fix' ? Math.max(0, Number(fixD59Spec?.d59aHeightQty ?? 0)) : 0;
+  const fixD59aW =
+    kind === 'fix'
+      ? Math.max(
+          0,
+          Number(fixD59Spec?.d59aWidthQty !== undefined ? fixD59Spec.d59aWidthQty : d59aQty)
+        )
+      : 0;
 
   // Check if a specific formula box exists for this exact outer section (e.g. D54A, D51A, D42)
   const outerAccEntry = Object.entries(categorySettings?.acc || {}).find(
@@ -1208,7 +1231,15 @@ export function computeOpenablePieces(
     const normKey = normalizeSectionCode(key);
     if (normKey === normOuter) return;
     if (normKey === 'D52' && (kind === 'fix' || d52Qty > 0)) return;
-    if (normKey === 'D59' && (d59Qty > 0 || d59aQty > 0)) return;
+    if ((kind === 'door' || kind === 'openwin') && (normKey === 'D59' || normKey === 'D59A')) {
+      return;
+    }
+    if (
+      normKey === 'D59' &&
+      (d59Qty > 0 || d59aQty > 0 || fixD59H > 0 || fixD59W > 0 || fixD59aH > 0 || fixD59aW > 0)
+    ) {
+      return;
+    }
 
     const targetSec = (accCfg.which && accCfg.which !== 'none' ? accCfg.which : key).toUpperCase();
     const f = categorySettings.formulas?.[key] || { h: { inch: 0, sutar: 0 }, w: { inch: 0, sutar: 0 } };
@@ -1233,20 +1264,50 @@ export function computeOpenablePieces(
     }
   });
 
-  if (d59Qty > 0) {
-    const f = categorySettings?.formulas?.['D59'];
-    const len = f && dimToInches(f.w) > 0 ? Math.max(0, width - dimToInches(f.w)) : width;
-    pieces.push({ section: 'D59', length: len, qty: d59Qty * q, source: src, label: 'D59 width', gauge });
-  }
-  if (d59aQty > 0) {
-    const f = categorySettings?.formulas?.['D59'];
-    const len = f && dimToInches(f.w) > 0 ? Math.max(0, width - dimToInches(f.w)) : width;
-    pieces.push({ section: 'D59A', length: len, qty: d59aQty * q, source: src, label: 'D59A width', gauge });
-  }
-  if (d52Qty > 0) {
-    const f = categorySettings?.formulas?.['D52'];
-    const len = f && dimToInches(f.w) > 0 ? Math.max(0, width - dimToInches(f.w)) : width;
-    pieces.push({ section: 'D52', length: len, qty: d52Qty * q, source: src, label: 'D52 width', gauge });
+  if (kind === 'fix') {
+    // Fix Frame ONLY: Separate Height & Width counters for D59 and D59A (no D52)
+    // + Automatic 2x (Double) D41 (Glass Beading / Gola) for every D59 & D59A piece
+    if (fixD59H > 0 && height > 0) {
+      pieces.push({ section: 'D59', length: height, qty: fixD59H * q, source: src, label: 'D59 height', gauge });
+    }
+    if (fixD59W > 0 && width > 0) {
+      pieces.push({ section: 'D59', length: width, qty: fixD59W * q, source: src, label: 'D59 width', gauge });
+    }
+    if (fixD59aH > 0 && height > 0) {
+      pieces.push({ section: 'D59A', length: height, qty: fixD59aH * q, source: src, label: 'D59A height', gauge });
+    }
+    if (fixD59aW > 0 && width > 0) {
+      pieces.push({ section: 'D59A', length: width, qty: fixD59aW * q, source: src, label: 'D59A width', gauge });
+    }
+
+    const extraD41HeightPcs = (fixD59H + fixD59aH) * 2;
+    if (extraD41HeightPcs > 0 && height > 0) {
+      pieces.push({
+        section: 'D41',
+        length: height,
+        qty: extraD41HeightPcs * q,
+        source: src,
+        label: 'D41 height (2x D59/D59A)',
+        gauge,
+      });
+    }
+    const extraD41WidthPcs = (fixD59W + fixD59aW) * 2;
+    if (extraD41WidthPcs > 0 && width > 0) {
+      pieces.push({
+        section: 'D41',
+        length: width,
+        qty: extraD41WidthPcs * q,
+        source: src,
+        label: 'D41 width (2x D59/D59A)',
+        gauge,
+      });
+    }
+  } else {
+    if (d52Qty > 0) {
+      const f = categorySettings?.formulas?.['D52'];
+      const len = f && dimToInches(f.w) > 0 ? Math.max(0, width - dimToInches(f.w)) : width;
+      pieces.push({ section: 'D52', length: len, qty: d52Qty * q, source: src, label: 'D52 width', gauge });
+    }
   }
 
   extras.forEach((ex) => {

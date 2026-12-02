@@ -222,44 +222,80 @@ export const downloadBlobFile = (blob: Blob, filename: string): void => {
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 20000);
+  setTimeout(() => URL.revokeObjectURL(url), 25000);
+};
+
+export const dataUrlToFile = (dataUrl: string, filename: string): File => {
+  const commaIdx = dataUrl.indexOf(',');
+  const header = commaIdx >= 0 ? dataUrl.slice(0, commaIdx) : '';
+  const b64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+  const mimeMatch = header.match(/data:([^;]+);/);
+  const mime = mimeMatch?.[1] || 'image/png';
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return new File([bytes], filename, { type: mime });
+};
+
+export const downloadFilesSequentially = async (
+  files: File[],
+  delayMs = 420
+): Promise<void> => {
+  const valid = files.filter(Boolean);
+  for (let idx = 0; idx < valid.length; idx++) {
+    downloadBlobFile(valid[idx], valid[idx].name);
+    if (idx < valid.length - 1) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
 };
 
 /**
- * Shares actual PNG or PDF files via native Android Share Sheet (Capacitor Filesystem + Share)
- * or Windows 10/11 / Browser native navigator.share({ files: [file] }) WITHOUT blocking on strict canShare checks.
- * Never falls back to text-only WhatsApp URLs — saves to Downloads if OS share is unavailable.
+ * Shares one or multiple PNG/PDF File objects via native Android Share Sheet (Capacitor Filesystem + Share)
+ * or Browser/Desktop native navigator.share({ files }) WITHOUT blocking on strict canShare checks.
+ * Falls back cleanly to sequential multi-file Downloads if OS multi-file share is unavailable.
  */
-export const shareOrDownloadFile = async ({
-  file,
+export const shareOrDownloadFiles = async ({
+  files,
   title,
   alsoDownloadOnFallback = true,
 }: {
-  file: File;
+  files: File[];
   title?: string;
   text?: string;
   alsoDownloadOnFallback?: boolean;
 }): Promise<'shared' | 'downloaded' | 'cancelled'> => {
-  const shareTitle = file.name || title || 'BOSS Quotation';
+  const validFiles = files.filter(Boolean);
+  if (validFiles.length === 0) return 'cancelled';
+  const shareTitle =
+    validFiles.length === 1
+      ? validFiles[0].name || title || 'BOSS Quotation'
+      : `${title || 'BOSS Quotation'} (${validFiles.length} Pages)`;
 
   // Step 1: Native Android / iOS Capacitor Share Sheet (when running inside Capacitor APK)
   if (Capacitor.isNativePlatform()) {
     try {
-      const base64Data = await blobToBase64(file);
-      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-      const written = await Filesystem.writeFile({
-        path: safeName,
-        data: base64Data,
-        directory: Directory.Cache,
-      });
-      const fileUri = await Filesystem.getUri({
-        path: safeName,
-        directory: Directory.Cache,
-      });
-      const resolvedUri = fileUri?.uri || written.uri;
+      const uris: string[] = [];
+      for (const f of validFiles) {
+        const base64Data = await blobToBase64(f);
+        const safeName = f.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+        const written = await Filesystem.writeFile({
+          path: safeName,
+          data: base64Data,
+          directory: Directory.Cache,
+        });
+        const fileUri = await Filesystem.getUri({
+          path: safeName,
+          directory: Directory.Cache,
+        });
+        uris.push(fileUri?.uri || written.uri);
+      }
       await Share.share({
         title: shareTitle,
-        url: resolvedUri,
+        files: uris,
+        url: uris.length === 1 ? uris[0] : undefined,
         dialogTitle: 'Share Quotation via',
       });
       return 'shared';
@@ -272,11 +308,11 @@ export const shareOrDownloadFile = async ({
     }
   }
 
-  // Step 2: Windows .exe & Web Browser — call navigator.share directly with File object (no canShare pre-block)
+  // Step 2: Windows .exe & Web Browser — call navigator.share directly with all File objects
   if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
     try {
       await navigator.share({
-        files: [file],
+        files: validFiles,
         title: shareTitle,
       });
       return 'shared';
@@ -288,18 +324,36 @@ export const shareOrDownloadFile = async ({
       if (msg.includes('cancel') || msg.includes('abort')) {
         return 'cancelled';
       }
-      // Older OS / WebView without file share support -> fall through cleanly to auto-download
+      // Older OS / WebView without multi-file share support -> fall through cleanly to auto-download
     }
   }
 
-  // Step 3: Clean file download fallback (never opens text-only WhatsApp link)
+  // Step 3: Clean sequential file download fallback
   if (alsoDownloadOnFallback) {
-    downloadBlobFile(file, file.name);
+    await downloadFilesSequentially(validFiles, 420);
     return 'downloaded';
   }
 
   return 'cancelled';
 };
+
+export const shareOrDownloadFile = async ({
+  file,
+  title,
+  text,
+  alsoDownloadOnFallback = true,
+}: {
+  file: File;
+  title?: string;
+  text?: string;
+  alsoDownloadOnFallback?: boolean;
+}): Promise<'shared' | 'downloaded' | 'cancelled'> =>
+  shareOrDownloadFiles({
+    files: [file],
+    title,
+    text,
+    alsoDownloadOnFallback,
+  });
 
 /**
  * Generates strict multi-page A4 Portrait print HTML so each canvas prints cleanly on its own A4 sheet.

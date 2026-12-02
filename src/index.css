@@ -233,8 +233,8 @@
 /* 3. TABLE BORDERS & PADDING ENGINE (WORKSHOP, CAD, MODERN, LUXURY, etc.)   */
 /* ========================================================================= */
 /* 1. COMPACT_WORKSHOP: Dense workshop padding, tight borders, high density data */
-.boss-theme-root[data-table-style="COMPACT_WORKSHOP"] table th,
-.boss-theme-root[data-table-style="COMPACT_WORKSHOP"] table td {
+.boss-theme-root[data-table-style="COMPACT_WORKSHOP"] table:not(.boss-quote-table) th,
+.boss-theme-root[data-table-style="COMPACT_WORKSHOP"] table:not(.boss-quote-table) td {
   padding-top: 0.22rem !important;
   padding-bottom: 0.22rem !important;
   padding-left: 0.38rem !important;
@@ -243,13 +243,13 @@
   border-width: 1px !important;
   border-color: var(--boss-border) !important;
 }
-.boss-theme-root[data-table-style="COMPACT_WORKSHOP"] table tbody tr:nth-child(even) {
+.boss-theme-root[data-table-style="COMPACT_WORKSHOP"] table:not(.boss-quote-table) tbody tr:nth-child(even) {
   background-color: rgba(255, 255, 255, 0.02) !important;
 }
 
 /* 2. SPACIOUS_MODERN: Generous breathing room, soft floating dividers, rounded corners */
-.boss-theme-root[data-table-style="SPACIOUS_MODERN"] table th,
-.boss-theme-root[data-table-style="SPACIOUS_MODERN"] table td {
+.boss-theme-root[data-table-style="SPACIOUS_MODERN"] table:not(.boss-quote-table) th,
+.boss-theme-root[data-table-style="SPACIOUS_MODERN"] table:not(.boss-quote-table) td {
   padding-top: 0.75rem !important;
   padding-bottom: 0.75rem !important;
   padding-left: 1rem !important;
@@ -260,11 +260,11 @@
 }
 
 /* 3. BLUEPRINT_CAD: Technical CAD grid, cyan/blue accented dividers, tabular numbers */
-.boss-theme-root[data-table-style="BLUEPRINT_CAD"] table {
+.boss-theme-root[data-table-style="BLUEPRINT_CAD"] table:not(.boss-quote-table) {
   border-collapse: collapse !important;
   border: 2px solid var(--boss-accent, #38BDF8) !important;
 }
-.boss-theme-root[data-table-style="BLUEPRINT_CAD"] table th {
+.boss-theme-root[data-table-style="BLUEPRINT_CAD"] table:not(.boss-quote-table) th {
   background-color: rgba(56, 189, 248, 0.12) !important;
   color: var(--boss-accent, #38BDF8) !important;
   border: 1px solid rgba(56, 189, 248, 0.35) !important;
@@ -272,43 +272,43 @@
   font-family: 'IBM Plex Mono', monospace !important;
   letter-spacing: 0.04em !important;
 }
-.boss-theme-root[data-table-style="BLUEPRINT_CAD"] table td {
+.boss-theme-root[data-table-style="BLUEPRINT_CAD"] table:not(.boss-quote-table) td {
   border: 1px solid rgba(56, 189, 248, 0.2) !important;
   padding: 0.35rem 0.65rem !important;
   font-family: 'IBM Plex Mono', monospace !important;
 }
 
 /* 4. GLASS_LUXURY: Frosted glass blur, golden border glow, gradient row highlights */
-.boss-theme-root[data-table-style="GLASS_LUXURY"] table {
+.boss-theme-root[data-table-style="GLASS_LUXURY"] table:not(.boss-quote-table) {
   backdrop-filter: blur(8px) !important;
   background: rgba(15, 23, 42, 0.6) !important;
   border: 1px solid rgba(245, 183, 56, 0.35) !important;
   border-radius: 12px !important;
   overflow: hidden !important;
 }
-.boss-theme-root[data-table-style="GLASS_LUXURY"] table th {
+.boss-theme-root[data-table-style="GLASS_LUXURY"] table:not(.boss-quote-table) th {
   background: linear-gradient(180deg, rgba(245, 183, 56, 0.18), rgba(245, 183, 56, 0.06)) !important;
   color: #F5B738 !important;
   padding: 0.6rem 0.85rem !important;
   border-bottom: 1px solid rgba(245, 183, 56, 0.3) !important;
 }
-.boss-theme-root[data-table-style="GLASS_LUXURY"] table td {
+.boss-theme-root[data-table-style="GLASS_LUXURY"] table:not(.boss-quote-table) td {
   padding: 0.5rem 0.85rem !important;
   border-bottom: 1px solid rgba(255, 255, 255, 0.05) !important;
 }
 
 /* 5. CHISELED_INDUSTRIAL: Heavy 2px solid industrial borders, tactile cell lines */
-.boss-theme-root[data-table-style="CHISELED_INDUSTRIAL"] table {
+.boss-theme-root[data-table-style="CHISELED_INDUSTRIAL"] table:not(.boss-quote-table) {
   border: 2px solid #475569 !important;
 }
-.boss-theme-root[data-table-style="CHISELED_INDUSTRIAL"] table th {
+.boss-theme-root[data-table-style="CHISELED_INDUSTRIAL"] table:not(.boss-quote-table) th {
   background: #1E293B !important;
   color: #FFFFFF !important;
   border: 1.5px solid #475569 !important;
   padding: 0.45rem 0.75rem !important;
   text-transform: uppercase !important;
 }
-.boss-theme-root[data-table-style="CHISELED_INDUSTRIAL"] table td {
+.boss-theme-root[data-table-style="CHISELED_INDUSTRIAL"] table:not(.boss-quote-table) td {
   border: 1px solid #334155 !important;
   padding: 0.4rem 0.75rem !important;
 }
@@ -359,14 +359,14 @@
   border-radius: 4px !important;
 }
 
-.boss-theme-root[data-template="GLASS_LUXURY"] .rounded-xl,
-.boss-theme-root[data-template="GLASS_LUXURY"] .rounded-2xl {
+.boss-theme-root[data-template="GLASS_LUXURY"] .rounded-xl:not(.boss-quote-sheet):not(.boss-quote-surface),
+.boss-theme-root[data-template="GLASS_LUXURY"] .rounded-2xl:not(.boss-quote-sheet):not(.boss-quote-surface) {
   border-radius: 18px !important;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
 }
 
-.boss-theme-root[data-template="ROYAL_CREST"] .rounded-xl,
-.boss-theme-root[data-template="ROYAL_CREST"] .rounded-2xl {
+.boss-theme-root[data-template="ROYAL_CREST"] .rounded-xl:not(.boss-quote-sheet):not(.boss-quote-surface),
+.boss-theme-root[data-template="ROYAL_CREST"] .rounded-2xl:not(.boss-quote-sheet):not(.boss-quote-surface) {
   border-radius: 14px !important;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4), inset 0 0 0 1px rgba(245, 183, 56, 0.14) !important;
 }
@@ -418,6 +418,43 @@
   color: #0F172A !important;
 }
 
+/* Quotation Sheet: 100% transparent tables, rows, cells & section wrappers (0% background fill) */
+.boss-theme-root[data-table-style] .boss-quote-sheet .boss-quote-content,
+.boss-theme-root[data-table-style] .boss-quote-sheet .boss-quote-surface,
+.boss-theme-root[data-table-style] .boss-quote-sheet table,
+.boss-theme-root[data-table-style] .boss-quote-sheet thead,
+.boss-theme-root[data-table-style] .boss-quote-sheet tbody,
+.boss-theme-root[data-table-style] .boss-quote-sheet tr,
+.boss-theme-root[data-table-style] .boss-quote-sheet tbody tr:nth-child(even),
+.boss-theme-root[data-table-style] .boss-quote-sheet tbody tr:nth-child(odd),
+.boss-theme-root[data-table-style] .boss-quote-sheet th,
+.boss-theme-root[data-table-style] .boss-quote-sheet td,
+.boss-theme-root .boss-quote-sheet .boss-quote-content,
+.boss-theme-root .boss-quote-sheet .boss-quote-surface,
+.boss-theme-root .boss-quote-sheet table,
+.boss-theme-root .boss-quote-sheet thead,
+.boss-theme-root .boss-quote-sheet tbody,
+.boss-theme-root .boss-quote-sheet tr,
+.boss-theme-root .boss-quote-sheet tbody tr:nth-child(even),
+.boss-theme-root .boss-quote-sheet tbody tr:nth-child(odd),
+.boss-theme-root .boss-quote-sheet th,
+.boss-theme-root .boss-quote-sheet td {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: none !important;
+}
+.boss-theme-root[data-table-style] .boss-quote-sheet table.boss-quote-table th,
+.boss-theme-root[data-table-style] .boss-quote-sheet table.boss-quote-table td,
+.boss-theme-root .boss-quote-sheet table.boss-quote-table th,
+.boss-theme-root .boss-quote-sheet table.boss-quote-table td {
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+  line-height: 1.15 !important;
+}
+
 @media print {
   @page {
     size: A4 portrait;
@@ -445,18 +482,42 @@
     margin: 0 auto !important;
     overflow: visible !important;
   }
-  #boss-official-a4-quotation-sheet {
+  #boss-official-a4-quotation-sheet,
+  .boss-quote-sheet {
     width: 210mm !important;
     height: 297mm !important;
     min-height: 297mm !important;
     max-width: 210mm !important;
     transform: none !important;
+    background: #FFFFFF !important;
+    color: #111827 !important;
     border: 1.5px solid #B45309 !important;
     box-shadow: none !important;
     border-radius: 0 !important;
     margin: 0 auto !important;
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
+  }
+  .boss-quote-sheet .boss-quote-surface,
+  .boss-quote-sheet table,
+  .boss-quote-sheet thead,
+  .boss-quote-sheet tbody,
+  .boss-quote-sheet tr,
+  .boss-quote-sheet th,
+  .boss-quote-sheet td {
+    background: transparent !important;
+    background-color: transparent !important;
+    color: #111827 !important;
+    border-color: #CBD5E1 !important;
+  }
+  .boss-quote-sheet thead th {
+    background: transparent !important;
+    background-color: transparent !important;
+    background-image: none !important;
+    color: #111827 !important;
+  }
+  .boss-quote-sheet .boss-quote-accent {
+    color: #92400E !important;
   }
   .boss-printable-chart {
     padding: 8mm !important;

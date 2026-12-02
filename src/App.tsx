@@ -870,25 +870,33 @@ export default function App() {
   const [mobileDownloadConfig, setMobileDownloadConfig] = useState<MobileDownloadConfig | null>(null);
   const [packages, setPackages] = useState<SubscriptionPackage[]>(() => getStarterPackages());
   const [layoutConfig, setLayoutConfig] = useState<ClientAppLayoutControlConfig>(() => {
+    const normalizeSavedSheetConfig = (raw: Record<string, any>): ClientAppLayoutControlConfig => {
+      const merged = {
+        ...getDefaultLayoutControlConfig(),
+        ...raw,
+      };
+      if (merged.letterheadOpacity === 0.07 && merged.watermarkOpacity === 7) {
+        merged.letterheadOpacity = 1;
+        merged.watermarkOpacity = 100;
+        if (merged.backgroundDarkness === 18) {
+          merged.backgroundDarkness = 0;
+        }
+      }
+      return merged;
+    };
     try {
       const rawUser = localStorage.getItem('boss_user_sheet_adjustments_v1');
       if (rawUser) {
         const parsedUser = JSON.parse(rawUser);
         if (parsedUser && typeof parsedUser === 'object') {
-          return {
-            ...getDefaultLayoutControlConfig(),
-            ...parsedUser,
-          };
+          return normalizeSavedSheetConfig(parsedUser);
         }
       }
       const rawStorage = localStorage.getItem(STORAGE_KEY);
       if (rawStorage) {
         const parsedStorage = JSON.parse(rawStorage);
         if (parsedStorage?.layoutConfig && typeof parsedStorage.layoutConfig === 'object') {
-          return {
-            ...getDefaultLayoutControlConfig(),
-            ...parsedStorage.layoutConfig,
-          };
+          return normalizeSavedSheetConfig(parsedStorage.layoutConfig);
         }
       }
     } catch {}
@@ -4500,23 +4508,138 @@ export default function App() {
           }}
           savedQuotations={savedQuotations}
           onSaveQuotationHistory={(q) => {
-            setSavedQuotations([q, ...savedQuotations]);
+            setSavedQuotations((prev) => [q, ...prev]);
             triggerGlobalToast('Quotation saved to History!');
           }}
           onDeleteQuotationHistory={(id) =>
-            setSavedQuotations(savedQuotations.filter((q) => q.id !== id))
+            setSavedQuotations((prev) => prev.filter((q) => q.id !== id))
           }
           onRestoreQuotation={(q) => {
             try {
-              if (q.windowsJson) setWindows(JSON.parse(q.windowsJson));
-              if (q.dgWindowsJson) setDgWindows(JSON.parse(q.dgWindowsJson));
-              else setDgWindows([]);
-              if (q.doorsJson) setDoors(JSON.parse(q.doorsJson));
-              if (q.fixframesJson) setFixFrames(JSON.parse(q.fixframesJson));
-              if (q.openableWindowsJson) setOpenableWindows(JSON.parse(q.openableWindowsJson));
-              if (q.slidingDoorsJson) setSlidingDoors(JSON.parse(q.slidingDoorsJson));
-              setCustomerName(q.customerName);
-              setCustomerPhone(q.customerPhone);
+              const safeParseArr = <T,>(json?: string): T[] => {
+                if (!json || typeof json !== 'string') return [];
+                try {
+                  const parsed = JSON.parse(json);
+                  return Array.isArray(parsed) ? parsed : [];
+                } catch {
+                  return [];
+                }
+              };
+
+              setWindows(safeParseArr(q.windowsJson));
+              setDgWindows(safeParseArr(q.dgWindowsJson));
+              setDoors(
+                safeParseArr<DoorItem>(q.doorsJson).map((d) => ({
+                  ...d,
+                  d59Qty: 0,
+                  d59aQty: 0,
+                }))
+              );
+              const restoredFixFrames = safeParseArr<FixFrameItem>(q.fixframesJson).map((f) => ({
+                ...f,
+                d59HeightQty: f.d59HeightQty ?? 0,
+                d59WidthQty: f.d59WidthQty !== undefined ? f.d59WidthQty : f.d59Qty || 0,
+                d59aHeightQty: f.d59aHeightQty ?? 0,
+                d59aWidthQty: f.d59aWidthQty !== undefined ? f.d59aWidthQty : f.d59aQty || 0,
+                d52Qty: 0,
+              }));
+              setFixFrames(restoredFixFrames);
+              setOpenableWindows(
+                safeParseArr<OpenableWindowItem>(q.openableWindowsJson).map((op) => ({
+                  ...op,
+                  d59Qty: 0,
+                  d59aQty: 0,
+                }))
+              );
+              setSlidingDoors(safeParseArr(q.slidingDoorsJson));
+
+              // Restore 100% of Extra Pieces (supports both extraPiecesJson and projectExtrasJson)
+              const restoredExtras = safeParseArr<ExtraPiece>(
+                q.extraPiecesJson && q.extraPiecesJson !== '[]'
+                  ? q.extraPiecesJson
+                  : q.projectExtrasJson
+              );
+              setProjectExtras(restoredExtras);
+
+              setCustomerName(q.customerName || '');
+              setCustomerPhone(q.customerPhone || '');
+
+              if (q.gauge) setCtxGauge(normalizeGauge(q.gauge));
+              if (q.ctxGaugeMode === 'ON' || q.ctxGaugeMode === 'OFF') {
+                setCtxGaugeMode(q.ctxGaugeMode);
+              }
+              if (q.color) setCtxColor(normalizeOfficialColor(q.color));
+              if (q.frameType) setCtxFrameType(q.frameType);
+
+              if (q.ctxGlassMode === 'ON' || q.ctxGlassMode === 'OFF') {
+                setCtxGlassMode(q.ctxGlassMode);
+              }
+              if (q.ctxGlassGauge) setCtxGlassGauge(q.ctxGlassGauge);
+              if (q.ctxGlassColor) setCtxGlassColor(q.ctxGlassColor);
+              if (q.glassFittingOption === 'FIX_RUBBER' || q.glassFittingOption === 'U_PVC') {
+                setGlassFittingOption(q.glassFittingOption);
+              }
+              if (q.unit === 'INCH_SUTAR' || q.unit === 'CM' || q.unit === 'MM') {
+                setMeasurementUnit(q.unit);
+              }
+
+              if (typeof q.hardwareRate === 'number' && !Number.isNaN(q.hardwareRate)) {
+                setHardwareRate(q.hardwareRate);
+              }
+              if (typeof q.discount === 'number' && !Number.isNaN(q.discount)) {
+                setMarkupPct(q.discount);
+              }
+              if (typeof q.transportRent === 'number' && !Number.isNaN(q.transportRent)) {
+                setTransportRent(q.transportRent);
+              }
+              if (typeof q.labourCost === 'number' && !Number.isNaN(q.labourCost)) {
+                setLabourCost(q.labourCost);
+              }
+
+              if (q.customRatesJson) {
+                try {
+                  const parsedRates = JSON.parse(q.customRatesJson);
+                  if (parsedRates && typeof parsedRates === 'object') {
+                    setRates(normalizeRatesMatrix(parsedRates));
+                  }
+                } catch {}
+              }
+              if (q.glassRatesJson) {
+                try {
+                  const parsedGlassRates = JSON.parse(q.glassRatesJson);
+                  if (parsedGlassRates && typeof parsedGlassRates === 'object') {
+                    setGlassRates(parsedGlassRates);
+                  }
+                } catch {}
+              }
+              if (q.customSectionsJson) {
+                setCustomSections(safeParseArr<string>(q.customSectionsJson));
+              }
+              if (q.hiddenSectionsJson) {
+                setHiddenSections(safeParseArr<string>(q.hiddenSectionsJson));
+              }
+              if (q.letterheadConfigJson) {
+                try {
+                  const parsedLh = JSON.parse(q.letterheadConfigJson);
+                  if (parsedLh && typeof parsedLh === 'object') {
+                    if (typeof parsedLh.customLetterheadBgUrl === 'string') {
+                      const validBg = sanitizeImageUrl(parsedLh.customLetterheadBgUrl);
+                      setCustomLetterheadBgUrl(
+                        validBg && !isBundledFallbackLetterhead(validBg, bossLetterheadCleanImg)
+                          ? validBg
+                          : ''
+                      );
+                    }
+                    if (parsedLh.sheetConfig && typeof parsedLh.sheetConfig === 'object') {
+                      setLayoutConfig((prev) => ({
+                        ...prev,
+                        ...parsedLh.sheetConfig,
+                      }));
+                    }
+                  }
+                } catch {}
+              }
+
               setCurrentCalcTab('QUOTATION');
               triggerGlobalToast(`Restored "${q.label}" into Calculator!`);
             } catch {
@@ -4571,6 +4694,7 @@ export default function App() {
                 setRateListEffectiveDate(parsed.rateListEffectiveDate.trim().toUpperCase());
               }
               if (parsed.packages) setPackages(parsed.packages);
+              if (Array.isArray(parsed.savedQuotations)) setSavedQuotations(parsed.savedQuotations);
               if (parsed.layoutConfig) setLayoutConfig(parsed.layoutConfig);
               if (typeof parsed.customLetterheadBgUrl === 'string') {
                 const validCustom = sanitizeImageUrl(parsed.customLetterheadBgUrl);

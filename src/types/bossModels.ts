@@ -91,6 +91,10 @@ export interface FixFrameItem {
   d59Qty: number;
   d59aQty: number;
   d52Qty: number;
+  d59HeightQty?: number;
+  d59WidthQty?: number;
+  d59aHeightQty?: number;
+  d59aWidthQty?: number;
   extras: ExtraPiece[];
 }
 
@@ -340,8 +344,18 @@ export interface SavedQuotation {
   customerName: string;
   customerPhone: string;
   gauge: string;
+  ctxGaugeMode?: 'ON' | 'OFF';
   color: string;
   frameType: string;
+  glassType?: string;
+  ctxGlassMode?: 'ON' | 'OFF';
+  ctxGlassGauge?: string;
+  ctxGlassColor?: string;
+  glassFittingOption?: 'FIX_RUBBER' | 'U_PVC';
+  unit?: MeasurementUnit;
+  discount?: number;
+  hardwareRate?: number;
+  quoteNumber?: string;
   grandTotal: number;
   alumTotal: number;
   hardwareTotal: number;
@@ -357,6 +371,12 @@ export interface SavedQuotation {
   openableWindowsJson: string;
   slidingDoorsJson: string;
   projectExtrasJson: string;
+  extraPiecesJson?: string;
+  customRatesJson?: string;
+  glassRatesJson?: string;
+  customSectionsJson?: string;
+  hiddenSectionsJson?: string;
+  letterheadConfigJson?: string;
 }
 
 export interface UserUploadedPhoto {
