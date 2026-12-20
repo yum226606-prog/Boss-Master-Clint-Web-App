@@ -1876,7 +1876,15 @@ export function findExistingAccountComboMatch(params: {
       }
 
       const rIp = String(r.ip_address || r.ipAddress || '').trim();
-      if (ipTarget.length >= 7 && rIp && rIp === ipTarget) reasons.push('IP_ADDRESS');
+      if (
+        ipTarget.length >= 7 &&
+        ipTarget.toLowerCase() !== 'unknown' &&
+        rIp &&
+        rIp.toLowerCase() !== 'unknown' &&
+        rIp === ipTarget
+      ) {
+        reasons.push('IP_ADDRESS');
+      }
 
       const rMac = String(r.mac_address || r.macAddress || '').trim().toLowerCase();
       if (macTarget.length >= 11 && rMac && rMac === macTarget) reasons.push('MAC_FINGERPRINT');
@@ -2136,7 +2144,15 @@ export function evaluateClientAccessState(params: {
     if (!r || typeof r !== 'object') return false;
     if (matchesRecord(r)) return true;
     const ip = String(r.ip_address || r.ipAddress || '').trim();
-    if (targetIp && ip && ip === targetIp) return true;
+    if (
+      targetIp &&
+      targetIp.toLowerCase() !== 'unknown' &&
+      ip &&
+      ip.toLowerCase() !== 'unknown' &&
+      ip === targetIp
+    ) {
+      return true;
+    }
     const mac = String(r.mac_address || r.macAddress || '').trim().toLowerCase();
     if (targetMac && mac && mac === targetMac) return true;
     return false;
@@ -2324,7 +2340,7 @@ export function evaluateClientAccessState(params: {
         arr.some((x) => String(x || '').trim().toLowerCase() === val.toLowerCase())
     );
   const isMasterBlocklisted =
-    inList(masterCfg?.blockedIps, targetIp) ||
+    (targetIp.toLowerCase() !== 'unknown' && inList(masterCfg?.blockedIps, targetIp)) ||
     inList(masterCfg?.blockedMacs, targetMac) ||
     inList(masterCfg?.blockedDevices, clientDeviceId) ||
     inList(masterCfg?.blockedEmails, targetEmail) ||
@@ -3488,8 +3504,12 @@ export async function getClientPublicIpAddress(): Promise<string> {
     const raw = localStorage.getItem(CLIENT_IP_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (parsed?.ip && Date.now() - Number(parsed.fetchedAt || 0) < 10 * 60 * 1000) {
+      const now = Date.now();
+      if (parsed?.ip && parsed.ip !== 'unknown' && now - Number(parsed.fetchedAt || 0) < 10 * 60 * 1000) {
         return String(parsed.ip);
+      }
+      if (parsed?.failedAt && now - Number(parsed.failedAt || 0) < 30 * 60 * 1000) {
+        return typeof parsed?.ip === 'string' && parsed.ip !== 'unknown' ? parsed.ip : '';
       }
     }
   } catch {
@@ -3497,7 +3517,8 @@ export async function getClientPublicIpAddress(): Promise<string> {
   }
 
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return getCachedPublicIpAddress();
+    const cached = getCachedPublicIpAddress();
+    return cached && cached.toLowerCase() !== 'unknown' ? cached : '';
   }
 
   if (publicIpInFlightPromise) {
@@ -3505,17 +3526,16 @@ export async function getClientPublicIpAddress(): Promise<string> {
   }
 
   publicIpInFlightPromise = (async (): Promise<string> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 2500);
       const resp = await fetch('https://api.ipify.org?format=json', {
         signal: controller.signal,
       });
-      clearTimeout(timer);
       if (resp.ok) {
         const data = await resp.json().catch(() => ({}));
-        if (data?.ip) {
-          const ip = String(data.ip).trim();
+        const ip = typeof data?.ip === 'string' ? data.ip.trim() : '';
+        if (ip && ip.toLowerCase() !== 'unknown') {
           try {
             localStorage.setItem(
               CLIENT_IP_STORAGE_KEY,
@@ -3528,9 +3548,23 @@ export async function getClientPublicIpAddress(): Promise<string> {
         }
       }
     } catch {
-      // non-fatal network fallback
+      // non-fatal network/ISP/connection reset fallback
+    } finally {
+      clearTimeout(timer);
     }
-    return getCachedPublicIpAddress();
+
+    const fallbackCached = getCachedPublicIpAddress();
+    const safeFallback =
+      fallbackCached && fallbackCached.toLowerCase() !== 'unknown' ? fallbackCached : '';
+    try {
+      localStorage.setItem(
+        CLIENT_IP_STORAGE_KEY,
+        JSON.stringify({ ip: safeFallback, fetchedAt: 0, failedAt: Date.now() })
+      );
+    } catch {
+      // ignore storage error
+    }
+    return safeFallback;
   })().finally(() => {
     publicIpInFlightPromise = null;
   });
