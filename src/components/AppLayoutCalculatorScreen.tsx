@@ -5001,24 +5001,67 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                     : doorSubTab === 'FIX'
                     ? 'Fix Frame'
                     : 'Openable Window';
+                const BASE_DOOR_FRAME_OPTIONS = [
+                  'D54A',
+                  'D51',
+                  'D51A',
+                  'D45',
+                  'D45A',
+                  'D42',
+                  'D42F',
+                  'D54F',
+                  'D51F',
+                  'D50',
+                  'D50A',
+                ];
+                const EXCLUDED_DOOR_FRAME_CODES = new Set([
+                  'D50B',
+                  'D41',
+                  'D41A',
+                  'D41B',
+                  'D41C',
+                  'D46',
+                  'D52',
+                  'D59',
+                  'D59A',
+                  'CW50MULLION',
+                  'CW50TRANSOM',
+                  'TH70FRAME',
+                ]);
+                const isAllowedDoorOuterOption = (code: string): boolean => {
+                  const norm = normalizeSectionCode(code);
+                  if (!norm) return false;
+                  if (EXCLUDED_DOOR_FRAME_CODES.has(norm)) return false;
+                  if (
+                    norm.startsWith('DG') ||
+                    norm.startsWith('GSPR') ||
+                    norm.startsWith('CW') ||
+                    norm.startsWith('TH') ||
+                    norm.startsWith('DC') ||
+                    norm.startsWith('KT') ||
+                    norm.startsWith('PIPE') ||
+                    norm.startsWith('ANGLE') ||
+                    norm.startsWith('ET') ||
+                    norm.startsWith('EF') ||
+                    norm.startsWith('AL') ||
+                    norm.startsWith('AA') ||
+                    norm.startsWith('M2') ||
+                    norm.startsWith('M3') ||
+                    norm.startsWith('SC') ||
+                    norm.startsWith('D29') ||
+                    norm.startsWith('D31') ||
+                    norm.startsWith('D32') ||
+                    norm === 'Z1' ||
+                    norm === 'Z2'
+                  ) {
+                    return false;
+                  }
+                  return true;
+                };
                 const outerOptions = Array.from(
                   new Set([
-                    'D54A',
-                    'D51',
-                    'D51A',
-                    'D45',
-                    'D45A',
-                    'D42',
-                    'D42F',
-                    'D54F',
-                    'D51F',
-                    'D50',
-                    'D50A',
-                    'D50B',
-                    'D41',
-                    'D46',
-                    ...customSections,
-                    ...DEFAULT_SECTIONS,
+                    ...BASE_DOOR_FRAME_OPTIONS,
+                    ...customSections.filter(isAllowedDoorOuterOption),
                   ])
                 );
 

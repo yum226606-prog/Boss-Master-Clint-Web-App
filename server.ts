@@ -957,7 +957,10 @@ app.post('/api/send-email-otp', async (req: Request, res: Response) => {
 async function startServer() {
   if (process.env.NODE_ENV === 'production') {
     app.use(express.static('dist'));
-    app.get('*', (_req: Request, res: Response) => {
+    app.use((req: Request, res: Response, next) => {
+      if (req.method !== 'GET' || req.path.startsWith('/api/')) {
+        return next();
+      }
       res.sendFile(path.resolve('dist', 'index.html'));
     });
   } else {

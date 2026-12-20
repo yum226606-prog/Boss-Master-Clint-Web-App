@@ -26,6 +26,7 @@ export const PRIMARY_OWNER_EMAIL = 'ssaboor2t@gmail.com';
 export const DEFAULT_OWNER_EMAILS = ['ssaboor2t@gmail.com', 'yum226606@gmail.com'];
 export const DEFAULT_OWNER_PHONES = ['3105524225'];
 export const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
+export const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
 export const INACTIVITY_LIMIT_MS = 3 * 24 * 60 * 60 * 1000;
 
 export function getTrialDurationMs(masterCfg?: Record<string, any> | null): number {
@@ -35,9 +36,9 @@ export function getTrialDurationMs(masterCfg?: Record<string, any> | null): numb
       masterCfg?.defaultTrialDays ??
       masterCfg?.default_trial_days ??
       masterCfg?.layoutConfig?.trialDays ??
-      2
+      3
   );
-  const days = Number.isFinite(rawDays) && rawDays > 0 ? Math.min(2, rawDays) : 2;
+  const days = Number.isFinite(rawDays) && rawDays > 0 ? Math.min(3, rawDays) : 3;
   return Math.round(days * 24 * 60 * 60 * 1000);
 }
 
@@ -1807,7 +1808,7 @@ export function computeExpiredTrialCarryForward(
     if (e) priorExpiries.push(e);
   }
 
-  const maxSafeStart = nowMs - Math.max(trialDurationMs, TWO_DAYS_MS) - 24 * 60 * 60 * 1000;
+  const maxSafeStart = nowMs - Math.max(trialDurationMs, THREE_DAYS_MS) - 24 * 60 * 60 * 1000;
   const oldestPriorStart = priorStarts.length > 0 ? Math.min(...priorStarts) : maxSafeStart;
   const trialStartTime = Math.min(oldestPriorStart, maxSafeStart);
 
@@ -2471,7 +2472,9 @@ export function evaluateClientAccessState(params: {
       tier = 'TRIAL';
       const dynamicTrialExpiry = rawTrialStart > 0 ? rawTrialStart + trialDurationMs : 0;
       expiresAt =
-        rawCloudExpiry > 0
+        rawCloudExpiry > 0 && dynamicTrialExpiry > 0
+          ? Math.min(rawCloudExpiry, dynamicTrialExpiry)
+          : rawCloudExpiry > 0
           ? rawCloudExpiry
           : dynamicTrialExpiry > 0
           ? dynamicTrialExpiry
@@ -2485,7 +2488,9 @@ export function evaluateClientAccessState(params: {
     status = 'TRIAL';
     tier = 'TRIAL';
     const dynamicTrialExpiry = rawTrialStart > 0 ? rawTrialStart + trialDurationMs : 0;
-    if (rawCloudExpiry > 0) {
+    if (rawCloudExpiry > 0 && dynamicTrialExpiry > 0) {
+      expiresAt = Math.min(rawCloudExpiry, dynamicTrialExpiry);
+    } else if (rawCloudExpiry > 0) {
       expiresAt = rawCloudExpiry;
     } else if (dynamicTrialExpiry > 0) {
       expiresAt = dynamicTrialExpiry;

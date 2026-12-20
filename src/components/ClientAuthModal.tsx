@@ -793,6 +793,8 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         ? 0
         : preEval.isExpired && preEval.expiresAt
         ? preEval.expiresAt
+        : preEval.status === 'TRIAL' && cloudExpiry > 0 && trialStart > 0
+        ? Math.min(cloudExpiry, trialStart + getTrialDurationMs(masterCfg))
         : cloudExpiry > 0
         ? cloudExpiry
         : trialStart + getTrialDurationMs(masterCfg),
@@ -804,11 +806,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       ...(String(matchedUser?.password_hash || '').trim()
         ? {
             password_hash: String(matchedUser?.password_hash || '').trim(),
-          }
-        : {}),
-      ...(String(matchedUser?.password || '').trim()
-        ? {
-            password: String(matchedUser?.password || '').trim(),
           }
         : {}),
       ...(isOwner
@@ -2677,7 +2674,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       ...(newPasswordHashToSave
         ? {
             password_hash: newPasswordHashToSave,
-            password: opts.password,
           }
         : {}),
       ...(gps
@@ -2778,7 +2774,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
               cnic: targetCnicCheck,
               shop_address: '',
               ...(storedHash ? { password_hash: storedHash } : {}),
-              ...(storedPlain ? { password: storedPlain } : {}),
               otp_verified: true,
               force_password_reset: false,
               ...commonTelemetryPayload,
@@ -2897,6 +2892,8 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         ? 0
         : preBlockCheck.isExpired && preBlockCheck.expiresAt
         ? preBlockCheck.expiresAt
+        : preBlockCheck.status === 'TRIAL' && cloudExpiry > 0 && trialStart > 0
+        ? Math.min(cloudExpiry, trialStart + getTrialDurationMs(masterCfg))
         : cloudExpiry > 0
         ? cloudExpiry
         : trialStart + getTrialDurationMs(masterCfg),
@@ -2908,11 +2905,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
       ...(String(matchedUser?.password_hash || '').trim()
         ? {
             password_hash: String(matchedUser?.password_hash || '').trim(),
-          }
-        : {}),
-      ...(String(matchedUser?.password || '').trim()
-        ? {
-            password: String(matchedUser?.password || '').trim(),
           }
         : {}),
       ...(isOwner
@@ -4160,9 +4152,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         ...(selfiePhoto ? { selfie_url: selfiePhoto } : {}),
         ...(shopPhoto ? { shop_photo_url: shopPhoto } : {}),
         password_hash: effectivePasswordHash,
-        ...(effectivePlainPassword
-          ? { password: regPassword }
-          : {}),
         ...(verifiedOtpDigits
           ? { otp_code: verifiedOtpDigits }
           : {}),
@@ -4218,9 +4207,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         cnic_back_url: cnicBackPhoto,
         ...signupNetTelemetrySubs,
         password_hash: effectivePasswordHash,
-        ...(effectivePlainPassword
-          ? { password: regPassword }
-          : {}),
         ...(verifiedOtpDigits
           ? { otp_code: verifiedOtpDigits }
           : {}),
@@ -4355,9 +4341,6 @@ export const ClientAuthModal: React.FC<ClientAuthModalProps> = ({
         userRole,
         hasPassword: Boolean(regPasswordHash || regPassword.trim()),
         ...(regPasswordHash ? { password_hash: regPasswordHash } : {}),
-        ...(regPassword.trim()
-          ? { password: regPassword }
-          : {}),
         ...(isOwner
           ? {
               isLifetimeFree: true,
