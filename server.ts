@@ -170,6 +170,7 @@ const DATA_DIR = path.resolve('data');
 const ORDERS_FILE = path.join(DATA_DIR, 'client_orders.json');
 const ALERTS_FILE = path.join(DATA_DIR, 'bank_alerts.json');
 const SUPPORT_REQUESTS_FILE = path.join(DATA_DIR, 'support_requests.json');
+const RATE_PROPOSALS_FILE = path.join(DATA_DIR, 'rate_update_proposals.json');
 const MIRROR_FILE = path.join(DATA_DIR, 'boss_cloud_mirror.json');
 const WEBHOOK_SECRET = process.env.PAYMENT_WEBHOOK_SECRET || 'boss_secure_webhook_2026_saboor_nawab';
 const SUPABASE_URL = (
@@ -198,6 +199,9 @@ function ensureDataFiles() {
   }
   if (!fs.existsSync(SUPPORT_REQUESTS_FILE)) {
     fs.writeFileSync(SUPPORT_REQUESTS_FILE, JSON.stringify([], null, 2), 'utf-8');
+  }
+  if (!fs.existsSync(RATE_PROPOSALS_FILE)) {
+    fs.writeFileSync(RATE_PROPOSALS_FILE, JSON.stringify([], null, 2), 'utf-8');
   }
 }
 ensureDataFiles();
@@ -871,6 +875,171 @@ app.post('/api/support-requests', async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to submit support request' });
+  }
+});
+
+// ----------------------------------------------------------------------------
+// 7B. CLIENT SCANNED RATE UPDATE PROPOSALS -> ADMIN REVIEW QUEUE
+// ----------------------------------------------------------------------------
+app.post('/api/client-rate-proposals', async (req: Request, res: Response) => {
+  try {
+    const {
+      userName = 'Client User',
+      userPhone = '',
+      userEmail = '',
+      deviceId = '',
+      effectiveDate = '',
+      source = 'CLIENT_SCAN',
+      rows = [],
+    } = req.body || {};
+
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return res.status(400).json({ ok: false, error: 'At least one rate row is required.' });
+    }
+
+    const normGauge = (raw: any): string => {
+      const s = String(raw || '').trim().toUpperCase().replace(/M+$/g, '').trim();
+      const num = parseFloat((s.match(/(\d+(?:\.\d+)?)/) || [])[1] || '1.6');
+      if (Number.isNaN(num) || num < 1.45) return '1.2mm';
+      if (num < 1.85) return '1.6mm';
+      if (num < 2.55) return '2mm';
+      if (num < 4.5) return '3mm';
+      return '6mm';
+    };
+    const normColor = (raw: any): string => {
+      const c = String(raw || '').trim().toUpperCase().replace(/[\s./_-]+/g, '');
+      if (c.includes('WOOD')) return 'ALU WOOD';
+      if (c.includes('SAHARA') || c.includes('SHARA') || c.includes('BROWN') || c === 'BRN' || c === 'BRO') return 'SAHARA / BROWN';
+      if (c.includes('H23') || c.includes('PCRAL') || c.includes('RAL') || c.includes('CHAMPAGNE') || c.includes('SHINE')) return 'H-23 / RAL/PC';
+      if (c.includes('BLACK') || c.includes('MULTI') || c === 'BLK' || c === 'BLAK') return 'BLACK';
+      return 'DULL';
+    };
+    const normSec = (raw: any): string =>
+      String(raw || '')
+        .trim()
+        .replace(/\s+(?:1\.2|1\.4|1\.5|1\.6|2\.0|2|3\.0|3|6\.0|6)\s*(?:M{1,4})?$/i, '')
+        .replace(/[\s.\-_]+/g, '')
+        .toUpperCase();
+
+    const cleanedRows: { sectionCode: string; gauge: string; color: string; rate: number }[] = [];
+    const rateMatrix: Record<string, Record<string, Record<string, number>>> = {};
+    for (const r of rows.slice(0, 1500)) {
+      const sectionCode = normSec(r?.sectionCode || r?.sectionTitle || '');
+      const gauge = normGauge(r?.gauge || '1.6mm');
+      const color = normColor(r?.color || 'DULL');
+      const rate = Math.round(Number(r?.rate || 0));
+      if (!sectionCode || !Number.isFinite(rate) || rate <= 0) continue;
+      cleanedRows.push({ sectionCode, gauge, color, rate });
+      if (!rateMatrix[gauge]) rateMatrix[gauge] = {};
+      if (!rateMatrix[gauge][color]) rateMatrix[gauge][color] = {};
+      rateMatrix[gauge][color][sectionCode] = rate;
+    }
+
+    if (cleanedRows.length === 0) {
+      return res.status(400).json({ ok: false, error: 'No valid positive rate rows found.' });
+    }
+
+    const now = Date.now();
+    const proposal = {
+      id: `rate_prop_${now}_${Math.random().toString(36).slice(2, 7)}`,
+      status: 'PENDING',
+      createdAt: now,
+      userName: String(userName || 'Client User').trim().slice(0, 120),
+      userPhone: String(userPhone || '').trim().slice(0, 40),
+      userEmail: String(userEmail || '').trim().slice(0, 120),
+      deviceId: String(deviceId || '').trim().slice(0, 120),
+      effectiveDate: String(effectiveDate || '').trim().toUpperCase().slice(0, 40),
+      source: String(source || 'CLIENT_SCAN').trim().slice(0, 40),
+      rowCount: cleanedRows.length,
+      rows: cleanedRows,
+      rateMatrix,
+    };
+
+    const existing = readJsonFile<any[]>(RATE_PROPOSALS_FILE, []);
+    const nextList = [proposal, ...(Array.isArray(existing) ? existing : [])].slice(0, 100);
+    writeJsonFile(RATE_PROPOSALS_FILE, nextList);
+
+    let syncedToSupabase = false;
+    try {
+      let cloudMerged = [...nextList];
+      try {
+        const readResp = await fetch(
+          `${SUPABASE_URL}/rest/v1/app_configs?id=eq.client_rate_proposals_v1&select=value`,
+          {
+            headers: {
+              apikey: SUPABASE_SERVER_KEY,
+              Authorization: `Bearer ${SUPABASE_SERVER_KEY}`,
+              Accept: 'application/json',
+            },
+          }
+        );
+        if (readResp.ok) {
+          const readRows = await readResp.json();
+          const prevCloud = Array.isArray(readRows) && readRows[0]?.value?.proposals;
+          if (Array.isArray(prevCloud)) {
+            const seen = new Map<string, any>();
+            [...prevCloud, ...nextList].forEach((p) => {
+              if (p && p.id) seen.set(p.id, p);
+            });
+            cloudMerged = Array.from(seen.values())
+              .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0))
+              .slice(0, 50);
+          }
+        }
+      } catch {
+        // continue with local proposal list
+      }
+
+      const payloadValue = {
+        updatedAt: now,
+        lastUpdated: now,
+        version: now,
+        proposals: cloudMerged,
+      };
+      let upsertResp = await fetch(`${SUPABASE_URL}/rest/v1/app_configs?on_conflict=id`, {
+        method: 'POST',
+        headers: {
+          apikey: SUPABASE_SERVER_KEY,
+          Authorization: `Bearer ${SUPABASE_SERVER_KEY}`,
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates,return=minimal',
+        },
+        body: JSON.stringify({
+          id: 'client_rate_proposals_v1',
+          key: 'client_rate_proposals_v1',
+          config_key: 'client_rate_proposals_v1',
+          updated_at: new Date(now).toISOString(),
+          value: payloadValue,
+        }),
+      });
+      if (!upsertResp.ok) {
+        upsertResp = await fetch(`${SUPABASE_URL}/rest/v1/app_configs?id=eq.client_rate_proposals_v1`, {
+          method: 'PATCH',
+          headers: {
+            apikey: SUPABASE_SERVER_KEY,
+            Authorization: `Bearer ${SUPABASE_SERVER_KEY}`,
+            'Content-Type': 'application/json',
+            Prefer: 'return=minimal',
+          },
+          body: JSON.stringify({
+            updated_at: new Date(now).toISOString(),
+            value: payloadValue,
+          }),
+        });
+      }
+      syncedToSupabase = upsertResp.ok;
+    } catch {
+      syncedToSupabase = false;
+    }
+
+    return res.json({
+      ok: true,
+      proposalId: proposal.id,
+      rowCount: proposal.rowCount,
+      syncedToSupabase,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ ok: false, error: err?.message || 'Failed to save rate proposal' });
   }
 });
 

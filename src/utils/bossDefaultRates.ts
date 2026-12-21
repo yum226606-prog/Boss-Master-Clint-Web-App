@@ -394,6 +394,8 @@ const NON_OFFICIAL_INTERMEDIATE_GAUGE_KEYS = new Set([
   '3.8MM',
   '4',
   '4MM',
+  '5',
+  '5MM',
   'STD',
 ]);
 

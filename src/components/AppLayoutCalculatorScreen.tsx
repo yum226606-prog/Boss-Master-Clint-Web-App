@@ -257,6 +257,8 @@ interface AppLayoutCalculatorScreenProps {
   onUpdateLetterheadBgUrl?: (url: string) => void;
   onRestoreDefaultBrandingAssets?: () => void;
   rateListSavedAt?: number | null;
+  rateSource?: 'ADMIN_CLOUD' | 'USER_LOCAL' | 'DEFAULT';
+  onSyncOfficialAdminRates?: () => void;
   rateListEffectiveDate?: string;
   onUpdateEffectiveDate?: (d: string) => void;
   geminiApiKey?: string;
@@ -524,6 +526,8 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
     onUpdateLetterheadBgUrl = () => {},
     onRestoreDefaultBrandingAssets = () => {},
     rateListSavedAt = null,
+    rateSource = 'DEFAULT',
+    onSyncOfficialAdminRates,
     rateListEffectiveDate = '',
     onUpdateEffectiveDate,
     geminiApiKey = '',
@@ -3464,6 +3468,7 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
         : getEffectiveServerNowMs()) || Date.now();
     [activeOffer, ...(broadcasts || [])].forEach((b) => {
       if (!b || !b.id) return;
+      if (b.id === 'pricing-meta-offer') return;
       if (seen.has(b.id)) return;
       seen.add(b.id);
       if (b.isActive === false || b.isVisible === false || b.showBanner === false) return;
@@ -8399,6 +8404,25 @@ export const AppLayoutCalculatorScreen: React.FC<AppLayoutCalculatorScreenProps>
                         ✓ Saved on Device ({new Date(rateListSavedAt).toLocaleDateString('en-GB')})
                       </span>
                     )}
+                    {rateSource === 'USER_LOCAL' ? (
+                      <span className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/50 text-amber-300 font-bold">
+                        <span>Local Scan (Sent to Admin)</span>
+                        {onSyncOfficialAdminRates && (
+                          <button
+                            type="button"
+                            onClick={onSyncOfficialAdminRates}
+                            className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 hover:bg-sky-500 hover:text-black cursor-pointer"
+                            title="Replace local rates with latest Official Admin Rates"
+                          >
+                            Sync Admin
+                          </button>
+                        )}
+                      </span>
+                    ) : rateSource === 'ADMIN_CLOUD' ? (
+                      <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-400/40 text-sky-300 font-bold">
+                        ☁️ Official Admin Rates
+                      </span>
+                    ) : null}
                     {cloudAccessInfo?.lastSyncedAt && (
                       <span className="text-sky-400 font-mono">
                         ☁️ Cloud ({cloudAccessInfo.status})

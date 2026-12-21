@@ -115,8 +115,12 @@ import {
   saveActiveSessionToken,
   saveAuthSession,
   saveCachedMasterEngineConfig,
+  saveCloudConfigVersions,
   saveLastActiveAtMs,
   setManualLoggedOut,
+  submitRateUpdateProposalToCloud,
+  loadCloudConfigVersions,
+  getConfigVersionStamp,
 } from './utils/adminApiConfig';
 
 const STORAGE_KEY = 'boss_aluminium_master_web_state_v1';
@@ -517,30 +521,56 @@ function resolveLivePackagesAndOfferFromConfigs(
     ...(Array.isArray(globalCfg.activeOffers) ? globalCfg.activeOffers : []),
     ...(Array.isArray(cfgMap.offers_v1) ? cfgMap.offers_v1 : []),
   ];
-  const activeFromList =
-    rawOffersList.find(
-      (o: any) => o && o.isActive !== false && o.isVisible !== false && o.showBanner !== false
-    ) || rawOffersList[0];
+  const activeFromList = rawOffersList.find(
+    (o: any) =>
+      o &&
+      typeof o === 'object' &&
+      o.isActive !== false &&
+      o.enabled !== false &&
+      o.isVisible !== false &&
+      o.showBanner !== false
+  );
 
-  const rawCandidateOffer =
-    globalCfg.activeOffer ||
-    globalCfg.discountOffer ||
-    globalCfg.specialOffer ||
-    globalCfg.promoOffer ||
-    globalCfg.offerBanner ||
-    globalCfg.activeBanner ||
-    globalCfg.bannerConfig ||
-    globalCfg.offer ||
-    pricingMeta.activeOffer ||
-    pricingMeta.offer ||
-    cfgMap.offer_banner_v1 ||
-    cfgMap.active_offer_v1 ||
-    cfgMap.discount_offer_v1 ||
-    activeFromList ||
-    null;
+  const authoritativeCfg = globalTs > masterTs ? globalConfigOnly : masterEngineOnly;
+  const secondaryCfg = globalTs > masterTs ? masterEngineOnly : globalConfigOnly;
+  const pickAuthoritativeField = (key: string): { found: boolean; value: any } => {
+    if (Object.prototype.hasOwnProperty.call(authoritativeCfg, key)) {
+      return { found: true, value: authoritativeCfg[key] };
+    }
+    if (Object.prototype.hasOwnProperty.call(secondaryCfg, key)) {
+      return { found: true, value: secondaryCfg[key] };
+    }
+    return { found: false, value: undefined };
+  };
+  const authActiveOffer = pickAuthoritativeField('activeOffer');
+  const authActiveBanner = pickAuthoritativeField('activeBanner');
+  const authoritativeOfferExplicitlyNull =
+    (authActiveOffer.found && (authActiveOffer.value === null || authActiveOffer.value === false)) ||
+    (!authActiveOffer.found &&
+      authActiveBanner.found &&
+      (authActiveBanner.value === null || authActiveBanner.value === false));
+
+  const rawCandidateOffer = authoritativeOfferExplicitlyNull
+    ? null
+    : authActiveOffer.value ||
+      globalCfg.discountOffer ||
+      globalCfg.specialOffer ||
+      globalCfg.promoOffer ||
+      globalCfg.offerBanner ||
+      authActiveBanner.value ||
+      globalCfg.bannerConfig ||
+      globalCfg.offer ||
+      pricingMeta.activeOffer ||
+      pricingMeta.offer ||
+      cfgMap.offer_banner_v1 ||
+      cfgMap.active_offer_v1 ||
+      cfgMap.discount_offer_v1 ||
+      activeFromList ||
+      null;
 
   const normalizeOfferObj = (raw: any): AppOfferBanner | null => {
     if (!raw || typeof raw !== 'object') return null;
+    if (String(raw.id || '').trim() === 'pricing-meta-offer') return null;
     const rawTitle = String(raw.title || raw.name || raw.heading || '').trim();
     const rawMsg = String(raw.message || raw.description || raw.text || '').trim();
     const rawBadge = String(raw.badgeText || raw.badge || 'SPECIAL OFFER').trim();
@@ -580,9 +610,16 @@ function resolveLivePackagesAndOfferFromConfigs(
   };
 
   let normalizedOffer = normalizeOfferObj(rawCandidateOffer);
-  if (!normalizedOffer && cleanGlobalDiscountPct > 0 && pricingMeta.showBanner !== false) {
+  if (
+    !normalizedOffer &&
+    !authoritativeOfferExplicitlyNull &&
+    cleanGlobalDiscountPct > 0 &&
+    pricingMeta.showBanner === true &&
+    pricingMeta.isDiscountActive !== false &&
+    pricingMeta.discountEnabled !== false
+  ) {
     normalizedOffer = {
-      id: 'pricing-meta-offer',
+      id: 'pricing-meta-banner-explicit',
       title: String(
         pricingMeta.offerTitle ||
           pricingMeta.title ||
@@ -602,7 +639,8 @@ function resolveLivePackagesAndOfferFromConfigs(
   }
 
   const hasOfferKeyInCloud = Boolean(
-    globalCfg.activeOffer !== undefined ||
+    authoritativeOfferExplicitlyNull ||
+      globalCfg.activeOffer !== undefined ||
       globalCfg.discountOffer !== undefined ||
       globalCfg.specialOffer !== undefined ||
       globalCfg.promoOffer !== undefined ||
@@ -620,6 +658,11 @@ function resolveLivePackagesAndOfferFromConfigs(
       rawOffersList.length > 0
   );
 
+  const allowFallbackGlobalDiscount =
+    !authoritativeOfferExplicitlyNull ||
+    pricingMeta.isDiscountActive === true ||
+    pricingMeta.discountEnabled === true;
+
   const globalOfferPct =
     normalizedOffer &&
     normalizedOffer.isActive !== false &&
@@ -627,7 +670,9 @@ function resolveLivePackagesAndOfferFromConfigs(
     normalizedOffer.showBanner !== false &&
     normalizedOffer.applyToAllPackages !== false
       ? Number(normalizedOffer.discountPct || cleanGlobalDiscountPct || 0)
-      : cleanGlobalDiscountPct;
+      : allowFallbackGlobalDiscount
+      ? cleanGlobalDiscountPct
+      : 0;
 
   const pkgCandidates: { list: any[]; ts: number; rank: number }[] = [];
   if (packagesV1List && packagesV1List.length > 0) {
@@ -983,6 +1028,21 @@ export default function App() {
     } catch {}
     return null;
   });
+  const [rateSource, setRateSource] = useState<'ADMIN_CLOUD' | 'USER_LOCAL' | 'DEFAULT'>(() => {
+    try {
+      const raw = localStorage.getItem(DEVICE_RATES_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.rateSource === 'USER_LOCAL' || parsed?.isUserLocalOverride === true) {
+          return 'USER_LOCAL';
+        }
+        if (parsed?.rateSource === 'ADMIN_CLOUD') {
+          return 'ADMIN_CLOUD';
+        }
+      }
+    } catch {}
+    return 'DEFAULT';
+  });
   const [rateListEffectiveDate, setRateListEffectiveDate] = useState<string>(() => {
     try {
       const devRaw = localStorage.getItem(DEVICE_RATES_KEY);
@@ -1301,41 +1361,82 @@ export default function App() {
         setActiveOffer(normalizedOffer);
       }
 
-      const rawBroadcasts = Array.isArray(globalCfg.broadcasts)
-        ? globalCfg.broadcasts
-        : Array.isArray(globalCfg.banners)
-        ? globalCfg.banners
-        : Array.isArray(globalCfg.announcements)
-        ? globalCfg.announcements
-        : Array.isArray(globalCfg.broadcastBanners)
-        ? globalCfg.broadcastBanners
+      const savedCloudVersions = loadCloudConfigVersions();
+      const nextCloudVersions: Record<string, string> = { ...savedCloudVersions };
+      const getRowStamp = (id: string) =>
+        getConfigVersionStamp(cfgMap[id], cfgTimestamps[id]);
+      const isRowNewer = (id: string): boolean => {
+        if (!cfgMap[id] && !cfgTimestamps[id]) return false;
+        const incoming = getRowStamp(id);
+        if (!incoming) return forceRates || !hasHydratedCloudConfigsInSessionRef.current;
+        return forceRates || savedCloudVersions[id] !== incoming;
+      };
+      const markRowSynced = (id: string) => {
+        const stamp = getRowStamp(id);
+        if (stamp) nextCloudVersions[id] = stamp;
+      };
+
+      const bannersV1Raw = cfgMap.banners_v1;
+      const bannersV1List = Array.isArray(bannersV1Raw)
+        ? bannersV1Raw
+        : Array.isArray(bannersV1Raw?.banners)
+        ? bannersV1Raw.banners
+        : Array.isArray(bannersV1Raw?.broadcasts)
+        ? bannersV1Raw.broadcasts
+        : Array.isArray(bannersV1Raw?.items)
+        ? bannersV1Raw.items
         : null;
-      if (rawBroadcasts) {
-        setBroadcasts(
-          rawBroadcasts
-            .map((b: any) =>
-              b && typeof b === 'object'
-                ? {
-                    id: String(b.id || 'admin-broadcast-1'),
-                    title: String(b.title || b.name || b.heading || 'Announcement').trim(),
-                    message: String(b.message || b.description || b.text || '').trim(),
-                    badgeText: String(b.badgeText || b.badge || 'NOTICE').trim(),
-                    isActive: b.isActive !== false && b.enabled !== false,
-                    isVisible: b.isVisible !== false,
-                    showBanner: b.showBanner !== false,
-                    createdAt: Number(b.createdAt || b.created_at || Date.now()),
-                    updatedAt: Number(b.updatedAt || b.updated_at || b.createdAt || Date.now()),
-                    createdBy: String(b.createdBy || 'Admin'),
-                    discountPct: Number(b.discountPct ?? b.discount_pct ?? b.discount ?? 0) || 0,
-                    discountCode: b.discountCode ? String(b.discountCode) : undefined,
-                    applyToAllPackages: b.applyToAllPackages !== false,
-                    expiresAt: b.expiresAt ? Number(b.expiresAt) : undefined,
-                    imageUrl: b.imageUrl ? String(b.imageUrl) : undefined,
-                  }
-                : null
-            )
-            .filter(Boolean) as AppOfferBanner[]
-        );
+      const shouldReplaceBanners =
+        (bannersV1List !== null && isRowNewer('banners_v1')) ||
+        isRowNewer('global_config') ||
+        isRowNewer('master_engine_config');
+
+      const rawBroadcasts =
+        bannersV1List !== null && (isRowNewer('banners_v1') || forceRates)
+          ? bannersV1List
+          : Array.isArray(globalCfg.broadcasts)
+          ? globalCfg.broadcasts
+          : Array.isArray(globalCfg.banners)
+          ? globalCfg.banners
+          : Array.isArray(globalCfg.announcements)
+          ? globalCfg.announcements
+          : Array.isArray(globalCfg.broadcastBanners)
+          ? globalCfg.broadcastBanners
+          : null;
+      if (rawBroadcasts && shouldReplaceBanners) {
+        const normalizedBroadcasts = rawBroadcasts
+          .map((b: any) =>
+            b && typeof b === 'object'
+              ? {
+                  id: String(b.id || 'admin-broadcast-1'),
+                  title: String(b.title || b.name || b.heading || 'Announcement').trim(),
+                  message: String(b.message || b.description || b.text || '').trim(),
+                  badgeText: String(b.badgeText || b.badge || 'NOTICE').trim(),
+                  isActive: b.isActive !== false && b.enabled !== false,
+                  isVisible: b.isVisible !== false,
+                  showBanner: b.showBanner !== false,
+                  createdAt: Number(b.createdAt || b.created_at || Date.now()),
+                  updatedAt: Number(b.updatedAt || b.updated_at || b.createdAt || Date.now()),
+                  createdBy: String(b.createdBy || 'Admin'),
+                  discountPct: Number(b.discountPct ?? b.discount_pct ?? b.discount ?? 0) || 0,
+                  discountCode: b.discountCode ? String(b.discountCode) : undefined,
+                  applyToAllPackages: b.applyToAllPackages !== false,
+                  expiresAt: b.expiresAt ? Number(b.expiresAt) : undefined,
+                  imageUrl: b.imageUrl ? String(b.imageUrl) : undefined,
+                }
+              : null
+          )
+          .filter(Boolean) as AppOfferBanner[];
+        setBroadcasts(normalizedBroadcasts);
+        try {
+          const curRaw = localStorage.getItem(STORAGE_KEY);
+          const curObj = curRaw ? JSON.parse(curRaw) : {};
+          curObj.broadcasts = normalizedBroadcasts;
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(curObj));
+        } catch {
+          // ignore storage quota errors
+        }
+        if (bannersV1List !== null) markRowSynced('banners_v1');
       }
 
       if (resolvedCloudPackages) {
@@ -1494,64 +1595,103 @@ export default function App() {
         });
       }
 
-      // 2. Complete Formulas Sync (Admin master_engine_config + formulas_v1 aliases)
-      const winF = formulasCfg.windowFormula || globalCfg.windowFormula || globalCfg.winFormulas;
-      if (winF && typeof winF === 'object') {
-        setWindowFormula({ ...getDefaultWindowFormula(), ...winF });
-      }
-      const dgWinF =
-        formulasCfg.dgWindowFormula ||
-        formulasCfg.dgWindowsFormula ||
-        globalCfg.dgWindowFormula ||
-        globalCfg.dgWindowsFormula ||
-        globalCfg.dgWinFormulas ||
-        globalCfg.dgWindowFormulas;
-      if (dgWinF && typeof dgWinF === 'object') {
-        setDgWindowFormula({ ...getDefaultDgWindowFormula(), ...dgWinF });
-      }
-      const sdF =
-        formulasCfg.slidingDoorFormula ||
-        globalCfg.slidingDoorFormula ||
-        globalCfg.slidingDoorFormulas;
-      if (sdF && typeof sdF === 'object') {
-        setSlidingDoorFormula({ ...getDefaultSlidingDoorFormula(), ...sdF });
-      }
-      const dF = formulasCfg.doorFormula || globalCfg.doorFormula || globalCfg.doorFormulas;
-      if (dF && typeof dF === 'object') setDoorFormula(dF);
-      const fF = formulasCfg.fixFormula || globalCfg.fixFormula || globalCfg.fixFormulas;
-      if (fF && typeof fF === 'object') setFixFormula(fF);
-      const opF =
-        formulasCfg.openwinFormula ||
-        globalCfg.openwinFormula ||
-        globalCfg.openableWinFormulas;
-      if (opF && typeof opF === 'object') setOpenwinFormula(opF);
-      const fsF =
-        formulasCfg.fSectionFormula ||
-        formulasCfg.fsectionFormula ||
-        globalCfg.fSectionFormula ||
-        globalCfg.fsectionFormula;
-      if (fsF && typeof fsF === 'object') {
-        setFSectionFormula({ ...getDefaultFSectionFormula(), ...fsF });
-      }
-      const glF = formulasCfg.glassFormulas || globalCfg.glassFormulas;
-      if (glF && typeof glF === 'object') {
-        const defGl = getDefaultGlassFormulas();
-        const mergedGl: Record<string, GlassFormula> = { ...defGl };
-        Object.entries(glF).forEach(([k, v]: [string, any]) => {
-          if (v && typeof v === 'object') {
-            mergedGl[k] = {
-              ...(defGl[k] || defGl.window),
-              ...v,
-            };
+      // 2. Complete Formulas Sync (Admin master_engine_config + formulas_v1 aliases — full-replace on newer version)
+      const formulasUpdatePatch: Record<string, any> = {};
+      if (isRowNewer('formulas_v1') || isRowNewer('master_engine_config') || isRowNewer('global_config')) {
+        const winF = formulasCfg.windowFormula || globalCfg.windowFormula || globalCfg.winFormulas;
+        if (winF && typeof winF === 'object') {
+          const nextWinF = { ...getDefaultWindowFormula(), ...winF };
+          setWindowFormula(nextWinF);
+          formulasUpdatePatch.windowFormula = nextWinF;
+        }
+        const dgWinF =
+          formulasCfg.dgWindowFormula ||
+          formulasCfg.dgWindowsFormula ||
+          globalCfg.dgWindowFormula ||
+          globalCfg.dgWindowsFormula ||
+          globalCfg.dgWinFormulas ||
+          globalCfg.dgWindowFormulas;
+        if (dgWinF && typeof dgWinF === 'object') {
+          const nextDgWinF = { ...getDefaultDgWindowFormula(), ...dgWinF };
+          setDgWindowFormula(nextDgWinF);
+          formulasUpdatePatch.dgWindowFormula = nextDgWinF;
+        }
+        const sdF =
+          formulasCfg.slidingDoorFormula ||
+          globalCfg.slidingDoorFormula ||
+          globalCfg.slidingDoorFormulas;
+        if (sdF && typeof sdF === 'object') {
+          const nextSdF = { ...getDefaultSlidingDoorFormula(), ...sdF };
+          setSlidingDoorFormula(nextSdF);
+          formulasUpdatePatch.slidingDoorFormula = nextSdF;
+        }
+        const dF = formulasCfg.doorFormula || globalCfg.doorFormula || globalCfg.doorFormulas;
+        if (dF && typeof dF === 'object') {
+          setDoorFormula(dF);
+          formulasUpdatePatch.doorFormula = dF;
+        }
+        const fF = formulasCfg.fixFormula || globalCfg.fixFormula || globalCfg.fixFormulas;
+        if (fF && typeof fF === 'object') {
+          setFixFormula(fF);
+          formulasUpdatePatch.fixFormula = fF;
+        }
+        const opF =
+          formulasCfg.openwinFormula ||
+          globalCfg.openwinFormula ||
+          globalCfg.openableWinFormulas;
+        if (opF && typeof opF === 'object') {
+          setOpenwinFormula(opF);
+          formulasUpdatePatch.openwinFormula = opF;
+        }
+        const fsF =
+          formulasCfg.fSectionFormula ||
+          formulasCfg.fsectionFormula ||
+          globalCfg.fSectionFormula ||
+          globalCfg.fsectionFormula;
+        if (fsF && typeof fsF === 'object') {
+          const nextFsF = { ...getDefaultFSectionFormula(), ...fsF };
+          setFSectionFormula(nextFsF);
+          formulasUpdatePatch.fSectionFormula = nextFsF;
+        }
+        const glF = formulasCfg.glassFormulas || globalCfg.glassFormulas;
+        if (glF && typeof glF === 'object') {
+          const defGl = getDefaultGlassFormulas();
+          const mergedGl: Record<string, GlassFormula> = { ...defGl };
+          Object.entries(glF).forEach(([k, v]: [string, any]) => {
+            if (v && typeof v === 'object') {
+              mergedGl[k] = {
+                ...(defGl[k] || defGl.window),
+                ...v,
+              };
+            }
+          });
+          setGlassFormulas(mergedGl);
+          formulasUpdatePatch.glassFormulas = mergedGl;
+        }
+        if (Object.keys(formulasUpdatePatch).length > 0) {
+          try {
+            const curRaw = localStorage.getItem(STORAGE_KEY);
+            const curObj = curRaw ? JSON.parse(curRaw) : {};
+            Object.assign(curObj, formulasUpdatePatch);
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(curObj));
+          } catch {
+            // ignore storage errors
           }
-        });
-        setGlassFormulas(mergedGl);
+        }
+        if (cfgMap.formulas_v1) markRowSynced('formulas_v1');
       }
 
-      // 3. Sections & Colors
+      // 3. Sections & Colors (full-replace from cloud on newer version so deleted sections don't stay stuck)
       const rawCustomSecs =
-        sectionsCfg.customSections || globalCfg.customSections || [];
-      if (Array.isArray(rawCustomSecs) && rawCustomSecs.length > 0) {
+        sectionsCfg.customSections !== undefined
+          ? sectionsCfg.customSections
+          : globalCfg.customSections;
+      let nextCustomForSync = customSections;
+      let nextHiddenForSync = hiddenSections;
+      if (
+        Array.isArray(rawCustomSecs) &&
+        (isRowNewer('custom_sections_v1') || isRowNewer('global_config') || isRowNewer('master_engine_config'))
+      ) {
         const normalizedCodes = Array.from(
           new Set(
             rawCustomSecs
@@ -1563,15 +1703,31 @@ export default function App() {
               .filter(Boolean)
           )
         );
-        if (normalizedCodes.length > 0) {
-          setCustomSections((prev) => Array.from(new Set([...prev, ...normalizedCodes])));
-        }
+        nextCustomForSync = normalizedCodes;
+        setCustomSections(normalizedCodes);
       }
       // Official 5 Colors always locked
       setAvailableColors([...OFFICIAL_COLORS]);
-      const incomingHidden = sectionsCfg.hiddenSections || globalCfg.hiddenSections;
-      if (Array.isArray(incomingHidden)) {
+      const incomingHidden =
+        sectionsCfg.hiddenSections !== undefined
+          ? sectionsCfg.hiddenSections
+          : globalCfg.hiddenSections;
+      if (
+        Array.isArray(incomingHidden) &&
+        (isRowNewer('custom_sections_v1') || isRowNewer('global_config') || isRowNewer('master_engine_config'))
+      ) {
+        nextHiddenForSync = incomingHidden;
         setHiddenSections(incomingHidden);
+      }
+      if (cfgMap.custom_sections_v1) {
+        try {
+          const curRaw = localStorage.getItem(STORAGE_KEY);
+          const curObj = curRaw ? JSON.parse(curRaw) : {};
+          curObj.customSections = nextCustomForSync;
+          curObj.hiddenSections = nextHiddenForSync;
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(curObj));
+        } catch {}
+        markRowSynced('custom_sections_v1');
       }
 
       // 4. Layout config (merge layout_config_v1 UI controls + master_engine_config lockedTabs & security flags, preserve client shopLogoUrl)
@@ -1649,60 +1805,149 @@ export default function App() {
         }));
       }
 
-      // 5. Rates & Glass Rates (sync when forceRates, no local device snapshot, or Admin pushed newer cloud update)
-      const hasLocalDeviceRates = Boolean(localStorage.getItem(DEVICE_RATES_KEY));
-      const cloudUpdatedAt = Number(globalCfg.lastUpdated || globalCfg.lastCloudSyncAt || 0);
+      // 5. Rates & Glass Rates — Strict "Latest-Date-Wins" Sync between DEVICE_RATES_KEY and cloud aluminium_rates_v1
+      const parseEffectiveDateMs = (raw?: string): number => {
+        const s = String(raw || '').trim().toUpperCase();
+        if (!s) return 0;
+        const dmy = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+        if (dmy) {
+          const dd = Number(dmy[1]);
+          const mm = Number(dmy[2]);
+          const yyyy = Number(dmy[3]);
+          if (mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) {
+            return Date.UTC(yyyy, mm - 1, dd);
+          }
+        }
+        const ymd = s.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
+        if (ymd) {
+          const yyyy = Number(ymd[1]);
+          const mm = Number(ymd[2]);
+          const dd = Number(ymd[3]);
+          if (mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) {
+            return Date.UTC(yyyy, mm - 1, dd);
+          }
+        }
+        const parsed = Date.parse(s.replace(/[-_]+/g, ' '));
+        return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+      };
+
+      const devRawSnap = (() => {
+        try {
+          const r = localStorage.getItem(DEVICE_RATES_KEY);
+          return r ? JSON.parse(r) : null;
+        } catch {
+          return null;
+        }
+      })();
+      const hasLocalDeviceRates = Boolean(devRawSnap?.rates);
+      const hasUserLocalOverride =
+        rateSource === 'USER_LOCAL' ||
+        devRawSnap?.rateSource === 'USER_LOCAL' ||
+        devRawSnap?.isUserLocalOverride === true;
+
+      const ratesRowTs = Date.parse(cfgTimestamps.aluminium_rates_v1 || '') || 0;
+      const cloudRatesUpdatedAt = Math.max(
+        ratesRowTs,
+        parseTimestampMs(ratesCfg.lastUpdated) || 0,
+        parseTimestampMs(ratesCfg.updatedAt) || 0,
+        parseTimestampMs(globalCfg.lastUpdated) || 0,
+        parseTimestampMs(globalCfg.lastCloudSyncAt) || 0
+      );
+      const localRatesUpdatedAt = Math.max(
+        parseTimestampMs(devRawSnap?.lastUpdated) || 0,
+        parseTimestampMs(devRawSnap?.savedAt) || 0,
+        Number(rateListSavedAt || 0)
+      );
+
+      const cloudEffectiveDateMs = parseEffectiveDateMs(cloudEffectiveDate);
+      const localEffectiveDateMs = parseEffectiveDateMs(
+        devRawSnap?.effectiveDate || rateListEffectiveDate
+      );
+      const hasBothEffectiveDates = cloudEffectiveDateMs > 0 && localEffectiveDateMs > 0;
+
+      const cloudDateStrictlyNewer =
+        (hasBothEffectiveDates && cloudEffectiveDateMs > localEffectiveDateMs) ||
+        (cloudRatesUpdatedAt > 0 && cloudRatesUpdatedAt > localRatesUpdatedAt);
+      const localDateStrictlyNewer =
+        hasUserLocalOverride &&
+        ((hasBothEffectiveDates && localEffectiveDateMs > cloudEffectiveDateMs) ||
+          (!cloudDateStrictlyNewer &&
+            localRatesUpdatedAt > 0 &&
+            cloudRatesUpdatedAt > 0 &&
+            localRatesUpdatedAt >= cloudRatesUpdatedAt));
+
+      const ratesVersionNewer =
+        cloudDateStrictlyNewer ||
+        (!localDateStrictlyNewer && isRowNewer('aluminium_rates_v1'));
+
       const shouldApplyCloudRates =
         forceRates ||
         !hasLocalDeviceRates ||
-        (cloudUpdatedAt > 0 && (!rateListSavedAt || cloudUpdatedAt > rateListSavedAt));
+        cloudDateStrictlyNewer ||
+        (!hasUserLocalOverride && ratesVersionNewer);
 
       const cloudRates = ratesCfg.rates || globalCfg.rates;
       const cloudGlassRates = ratesCfg.glassRates || globalCfg.glassRates;
-      const nextMergedGlassRates =
-        shouldApplyCloudRates && cloudGlassRates && typeof cloudGlassRates === 'object'
-          ? mergeGlassRatesWithDefaults(cloudGlassRates)
+      const hasValidCloudRates = Boolean(
+        cloudRates && typeof cloudRates === 'object' && Object.keys(cloudRates).length > 0
+      );
+      const nextCloudGlassRates =
+        shouldApplyCloudRates &&
+        cloudGlassRates &&
+        typeof cloudGlassRates === 'object' &&
+        Object.keys(cloudGlassRates).length > 0
+          ? (() => {
+              const cleanGlass: Record<string, Record<string, number>> = {};
+              Object.entries(cloudGlassRates).forEach(([gk, colMap]) => {
+                if (!colMap || typeof colMap !== 'object' || Object.keys(colMap).length === 0) return;
+                const normKey = gk.trim().toUpperCase() === 'DG' ? 'DG' : gk.trim();
+                cleanGlass[normKey] = { ...(colMap as Record<string, number>) };
+              });
+              return Object.keys(cleanGlass).length > 0
+                ? cleanGlass
+                : mergeGlassRatesWithDefaults(cloudGlassRates);
+            })()
           : null;
 
-      if (shouldApplyCloudRates && cloudRates && typeof cloudRates === 'object') {
-        const mergedRates = normalizeRatesMatrix(getInitialRates());
-        const normalizedCloud = normalizeRatesMatrix(cloudRates);
-        Object.entries(normalizedCloud).forEach(([g, colObj]) => {
-          if (!mergedRates[g]) mergedRates[g] = {};
-          Object.entries(colObj || {}).forEach(([col, secObj]) => {
-            if (!mergedRates[g][col]) mergedRates[g][col] = {};
-            Object.entries(secObj || {}).forEach(([sec, val]) => {
-              if (val > 0) {
-                mergedRates[g][col][sec] = val;
-              }
-            });
-          });
-        });
-        setRates(mergedRates);
-        if (forceRates) {
-          persistRatesSnapshotToDevice(
-            mergedRates,
-            nextMergedGlassRates || glassRates,
-            [...OFFICIAL_COLORS],
-            customSections,
-            hiddenSections,
-            cloudEffectiveDate || rateListEffectiveDate
-          );
-        }
+      if (shouldApplyCloudRates && hasValidCloudRates) {
+        // Strict Full-Replace in canonical format (NO hardcoded defaults/DG merging back deleted keys)
+        const replacedCloudRates = normalizeRatesMatrix(cloudRates);
+        setRates(replacedCloudRates);
+        setRateSource('ADMIN_CLOUD');
+        persistRatesSnapshotToDevice(
+          replacedCloudRates,
+          nextCloudGlassRates || glassRates,
+          [...OFFICIAL_COLORS],
+          nextCustomForSync,
+          nextHiddenForSync,
+          cloudEffectiveDate || rateListEffectiveDate,
+          cloudRatesUpdatedAt > 0 ? cloudRatesUpdatedAt : Date.now(),
+          'ADMIN_CLOUD'
+        );
+        if (cfgMap.aluminium_rates_v1) markRowSynced('aluminium_rates_v1');
       }
-      if (nextMergedGlassRates) {
-        setGlassRates(nextMergedGlassRates);
-        if (forceRates && (!cloudRates || typeof cloudRates !== 'object')) {
+      if (nextCloudGlassRates) {
+        setGlassRates(nextCloudGlassRates);
+        if (!hasValidCloudRates) {
           persistRatesSnapshotToDevice(
             rates,
-            nextMergedGlassRates,
+            nextCloudGlassRates,
             [...OFFICIAL_COLORS],
-            customSections,
-            hiddenSections,
-            cloudEffectiveDate || rateListEffectiveDate
+            nextCustomForSync,
+            nextHiddenForSync,
+            cloudEffectiveDate || rateListEffectiveDate,
+            cloudRatesUpdatedAt > 0 ? cloudRatesUpdatedAt : Date.now(),
+            'ADMIN_CLOUD'
           );
         }
       }
+
+      if (cfgMap.pricing_meta_v1) markRowSynced('pricing_meta_v1');
+      if (cfgMap.packages_v1) markRowSynced('packages_v1');
+      if (cfgMap.layout_config_v1) markRowSynced('layout_config_v1');
+      if (cfgMap.global_config) markRowSynced('global_config');
+      if (cfgMap.master_engine_config) markRowSynced('master_engine_config');
+      saveCloudConfigVersions(nextCloudVersions);
         }
 
       // 6. Live Admin Access Control (Block Account/Device/IP/MAC/CNIC/Email, Remote force_logout_at & RESET_, VIP, Trial/Subscription Expiry)
@@ -2893,7 +3138,13 @@ export default function App() {
           setPackages(parsed.packages.filter(isPackageVisibleToClient));
         }
         if (parsed.bankAccounts?.length) setBankAccounts(parsed.bankAccounts);
-        if (parsed.activeOffer !== undefined) setActiveOffer(parsed.activeOffer);
+        if (parsed.activeOffer !== undefined) {
+          setActiveOffer(
+            parsed.activeOffer && parsed.activeOffer.id === 'pricing-meta-offer'
+              ? null
+              : parsed.activeOffer
+          );
+        }
         if (Array.isArray(parsed.broadcasts)) setBroadcasts(parsed.broadcasts);
         if (
           parsed.mainLogoUrl &&
@@ -3207,12 +3458,13 @@ export default function App() {
             'packages_v1',
             'pricing_meta_v1',
             'aluminium_rates_v1',
+            'banners_v1',
             'company_branding_v1',
             'company_branding',
             'layout_config_v1',
             'letterhead_bg_url',
           ],
-          alwaysRefreshIds: ['packages_v1'],
+          alwaysRefreshIds: ['packages_v1', 'banners_v1'],
           timeoutMs: 6000,
         })
           .then((cfgOnlyRes) => {
@@ -3870,32 +4122,43 @@ export default function App() {
     nextColors = availableColors,
     nextCustomSections = customSections,
     nextHiddenSections = hiddenSections,
-    nextEffectiveDate = rateListEffectiveDate
+    nextEffectiveDate = rateListEffectiveDate,
+    savedAtOverride?: number,
+    sourceOverride?: 'ADMIN_CLOUD' | 'USER_LOCAL' | 'DEFAULT'
   ) => {
-    const savedAt = Date.now();
+    const normalizedNextRates = normalizeRatesMatrix(nextRates);
+    const savedAt =
+      typeof savedAtOverride === 'number' && savedAtOverride > 0 ? savedAtOverride : Date.now();
+    const effectiveSource = sourceOverride || rateSource;
+    const isUserLocalOverride = effectiveSource === 'USER_LOCAL';
     try {
       localStorage.setItem(
         DEVICE_RATES_KEY,
         JSON.stringify({
-          rates: nextRates,
+          rates: normalizedNextRates,
           glassRates: nextGlassRates,
           availableColors: [...OFFICIAL_COLORS],
           customSections: nextCustomSections,
           hiddenSections: nextHiddenSections,
           effectiveDate: nextEffectiveDate,
           savedAt,
+          lastUpdated: savedAt,
+          rateSource: effectiveSource,
+          isUserLocalOverride,
         })
       );
       const curRaw = localStorage.getItem(STORAGE_KEY);
       const curObj = curRaw ? JSON.parse(curRaw) : {};
-      curObj.rates = nextRates;
+      curObj.rates = normalizedNextRates;
       curObj.glassRates = nextGlassRates;
       curObj.availableColors = [...OFFICIAL_COLORS];
       curObj.customSections = nextCustomSections;
       curObj.hiddenSections = nextHiddenSections;
       curObj.rateListEffectiveDate = nextEffectiveDate;
+      curObj.rateSource = effectiveSource;
       localStorage.setItem(STORAGE_KEY, JSON.stringify(curObj));
       setRateListSavedAt(savedAt);
+      setRateSource(effectiveSource);
     } catch {
       // ignore storage errors
     }
@@ -3903,8 +4166,17 @@ export default function App() {
   };
 
   const handleSaveRatesToDevice = () => {
-    persistRatesSnapshotToDevice();
-    triggerGlobalToast('✅ Rate List saved permanently on this device!');
+    persistRatesSnapshotToDevice(
+      rates,
+      glassRates,
+      availableColors,
+      customSections,
+      hiddenSections,
+      rateListEffectiveDate,
+      undefined,
+      'USER_LOCAL'
+    );
+    triggerGlobalToast('✅ Rate List saved locally on this device!');
   };
 
   const handleApplyRateListRows = (
@@ -3963,10 +4235,33 @@ export default function App() {
       lockedColors,
       uniqueCustom,
       hiddenSections,
-      nextEffectiveDate
+      nextEffectiveDate,
+      undefined,
+      'USER_LOCAL'
     );
+
+    const cleanedProposalRows = rows
+      .map((r) => ({
+        sectionCode: normalizeSectionCode(r.sectionCode || ''),
+        gauge: normalizeGauge(r.gauge || '1.6mm'),
+        color: normalizeOfficialColor(r.color || 'DULL'),
+        rate: Math.round(Number(r.rate || 0)),
+      }))
+      .filter((r) => r.sectionCode && r.rate > 0);
+    if (cleanedProposalRows.length > 0) {
+      void submitRateUpdateProposalToCloud({
+        userName: authSession?.name || companyName || 'Client User',
+        userPhone: authSession?.phone || '',
+        userEmail: authSession?.email || '',
+        deviceId: authSession?.deviceId || clientDeviceId,
+        effectiveDate: nextEffectiveDate,
+        source: 'CLIENT_SCAN',
+        rows: cleanedProposalRows,
+      });
+    }
+
     triggerGlobalToast(
-      `✅ Updated ${updated} & added ${inserted} ITTEHAD rates — saved to your device!`
+      `✅ Updated ${updated} & added ${inserted} rates locally — sent to Admin for review!`
     );
     return { updated, inserted };
   };
@@ -3992,9 +4287,18 @@ export default function App() {
       });
     });
     setRates(nextRates);
-    persistRatesSnapshotToDevice(nextRates);
+    persistRatesSnapshotToDevice(
+      nextRates,
+      glassRates,
+      availableColors,
+      customSections,
+      hiddenSections,
+      rateListEffectiveDate,
+      undefined,
+      'USER_LOCAL'
+    );
     triggerGlobalToast(
-      `✅ Adjusted rates by ${pct > 0 ? '+' : ''}${pct}% & saved on your device!`
+      `✅ Adjusted rates by ${pct > 0 ? '+' : ''}${pct}% & saved locally on your device!`
     );
   };
 
@@ -4002,14 +4306,32 @@ export default function App() {
     const allSecs = Array.from(new Set([...DEFAULT_SECTIONS, ...customSections]));
     const zeroed = getClearedZeroRates(allSecs, availableColors);
     setRates(zeroed);
-    persistRatesSnapshotToDevice(zeroed);
+    persistRatesSnapshotToDevice(
+      zeroed,
+      glassRates,
+      availableColors,
+      customSections,
+      hiddenSections,
+      rateListEffectiveDate,
+      undefined,
+      'USER_LOCAL'
+    );
     triggerGlobalToast('All Rate List prices have been cleared to 0!');
   };
 
   const handleRestoreDefaultRates = () => {
     const def = getInitialRates();
     setRates(def);
-    persistRatesSnapshotToDevice(def);
+    persistRatesSnapshotToDevice(
+      def,
+      glassRates,
+      availableColors,
+      customSections,
+      hiddenSections,
+      rateListEffectiveDate,
+      undefined,
+      'DEFAULT'
+    );
     triggerGlobalToast('Factory Default Rate List restored & saved!');
   };
 
@@ -4399,18 +4721,16 @@ export default function App() {
             const normCol = normalizeOfficialColor(c);
             const normSec = normalizeSectionCode(sec);
             if (!normSec) return;
-            const updatedColorMap: Record<string, number> = {
-              ...(rates[normG]?.[normCol] || {}),
-              [normSec]: r,
-            };
-            const nextG = {
-              ...(rates[normG] || {}),
-              [normCol]: updatedColorMap,
-            };
-            setRates({
-              ...rates,
-              [normG]: nextG,
-            });
+            setRates((prev) => ({
+              ...prev,
+              [normG]: {
+                ...(prev[normG] || {}),
+                [normCol]: {
+                  ...(prev[normG]?.[normCol] || {}),
+                  [normSec]: r,
+                },
+              },
+            }));
           }}
           glassRates={glassRates}
           onUpdateGlassRate={(g, c, r) => {
@@ -4665,6 +4985,10 @@ export default function App() {
             }));
           }}
           rateListSavedAt={rateListSavedAt}
+          rateSource={rateSource}
+          onSyncOfficialAdminRates={() => {
+            void syncFromSupabase({ forceRates: true, silent: false, isManual: true });
+          }}
           rateListEffectiveDate={rateListEffectiveDate}
           onUpdateEffectiveDate={setRateListEffectiveDate}
           geminiApiKey={syncedGeminiApiKey}

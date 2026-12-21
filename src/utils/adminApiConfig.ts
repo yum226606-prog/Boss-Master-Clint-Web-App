@@ -919,6 +919,7 @@ export function clearAppConfigCache(): void {
     localStorage.removeItem(APP_CONFIGS_CACHE_KEY);
     localStorage.removeItem(APP_CONFIGS_META_KEY);
     localStorage.removeItem(MASTER_ENGINE_CACHE_KEY);
+    localStorage.removeItem('boss_cloud_config_versions_v1');
   } catch {
     // ignore storage errors
   }
@@ -4777,5 +4778,73 @@ export function isBlockedByMasterRules(params: {
   });
 }
 
+export const CLOUD_CONFIG_VERSIONS_KEY = 'boss_cloud_config_versions_v1';
 
+export function loadCloudConfigVersions(): Record<string, string> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(CLOUD_CONFIG_VERSIONS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
+export function saveCloudConfigVersions(versions: Record<string, string>): void {
+  if (typeof window === 'undefined' || !versions || typeof versions !== 'object') return;
+  try {
+    localStorage.setItem(CLOUD_CONFIG_VERSIONS_KEY, JSON.stringify(versions));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function getConfigVersionStamp(rowValue: any, rowUpdatedAt?: string): string {
+  const rowTs = rowUpdatedAt ? Date.parse(rowUpdatedAt) || 0 : 0;
+  const valLast = Number(rowValue?.lastUpdated || 0) || 0;
+  const valUpd =
+    typeof rowValue?.updatedAt === 'string'
+      ? Date.parse(rowValue.updatedAt) || 0
+      : Number(rowValue?.updatedAt || 0) || 0;
+  const valSync = Number(rowValue?.lastCloudSyncAt || 0) || 0;
+  const valVer =
+    rowValue?.version !== undefined && rowValue?.version !== null
+      ? String(rowValue.version).trim()
+      : '';
+  const maxTs = Math.max(rowTs, valLast, valUpd, valSync);
+  if (maxTs <= 0 && !valVer) return '';
+  return `${maxTs}|${valVer}`;
+}
+
+export async function submitRateUpdateProposalToCloud(payload: {
+  userName?: string;
+  userPhone?: string;
+  userEmail?: string;
+  deviceId?: string;
+  effectiveDate?: string;
+  source?: string;
+  rows: { sectionCode: string; gauge: string; color: string; rate: number }[];
+}): Promise<{ ok: boolean; syncedToSupabase?: boolean }> {
+  if (typeof window === 'undefined' || !Array.isArray(payload.rows) || payload.rows.length === 0) {
+    return { ok: false };
+  }
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 8000);
+  try {
+    const resp = await fetch('/api/client-rate-proposals', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    if (!resp.ok) return { ok: false };
+    const data = await resp.json().catch(() => null);
+    return { ok: Boolean(data?.ok), syncedToSupabase: Boolean(data?.syncedToSupabase) };
+  } catch {
+    return { ok: false };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
