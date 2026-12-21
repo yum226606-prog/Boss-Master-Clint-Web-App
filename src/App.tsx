@@ -1805,7 +1805,7 @@ export default function App() {
         }));
       }
 
-      // 5. Rates & Glass Rates — Strict "Latest-Date-Wins" Sync between DEVICE_RATES_KEY and cloud aluminium_rates_v1
+      // 5. Rates & Glass Rates — Strict Stale-Cloud Guard ("Latest-Date-Wins") between DEVICE_RATES_KEY and cloud aluminium_rates_v1
       const parseEffectiveDateMs = (raw?: string): number => {
         const s = String(raw || '').trim().toUpperCase();
         if (!s) return 0;
@@ -1831,6 +1831,35 @@ export default function App() {
         return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
       };
 
+      const compareRateVersions = (cloudRaw: unknown, localRaw: unknown): number | null => {
+        const cStr = String(cloudRaw ?? '').trim();
+        const lStr = String(localRaw ?? '').trim();
+        if (!cStr || !lStr) return null;
+        if (cStr === lStr) return 0;
+        const cNum = Number(cStr.replace(/^v/i, ''));
+        const lNum = Number(lStr.replace(/^v/i, ''));
+        if (Number.isFinite(cNum) && Number.isFinite(lNum)) {
+          return cNum > lNum ? 1 : cNum < lNum ? -1 : 0;
+        }
+        const cParts = cStr.replace(/^v/i, '').split('.').map((p) => Number(p));
+        const lParts = lStr.replace(/^v/i, '').split('.').map((p) => Number(p));
+        if (cParts.every((n) => Number.isFinite(n)) && lParts.every((n) => Number.isFinite(n))) {
+          const maxLen = Math.max(cParts.length, lParts.length);
+          for (let i = 0; i < maxLen; i++) {
+            const cv = cParts[i] || 0;
+            const lv = lParts[i] || 0;
+            if (cv !== lv) return cv > lv ? 1 : -1;
+          }
+          return 0;
+        }
+        const cDate = parseTimestampMs(cStr) || 0;
+        const lDate = parseTimestampMs(lStr) || 0;
+        if (cDate > 0 && lDate > 0) {
+          return cDate > lDate ? 1 : cDate < lDate ? -1 : 0;
+        }
+        return null;
+      };
+
       const devRawSnap = (() => {
         try {
           const r = localStorage.getItem(DEVICE_RATES_KEY);
@@ -1840,57 +1869,94 @@ export default function App() {
         }
       })();
       const hasLocalDeviceRates = Boolean(devRawSnap?.rates);
-      const hasUserLocalOverride =
-        rateSource === 'USER_LOCAL' ||
-        devRawSnap?.rateSource === 'USER_LOCAL' ||
-        devRawSnap?.isUserLocalOverride === true;
 
       const ratesRowTs = Date.parse(cfgTimestamps.aluminium_rates_v1 || '') || 0;
-      const cloudRatesUpdatedAt = Math.max(
+      const cloudRatesOwnUpdatedAt = Math.max(
         ratesRowTs,
         parseTimestampMs(ratesCfg.lastUpdated) || 0,
         parseTimestampMs(ratesCfg.updatedAt) || 0,
-        parseTimestampMs(globalCfg.lastUpdated) || 0,
-        parseTimestampMs(globalCfg.lastCloudSyncAt) || 0
+        parseTimestampMs(ratesCfg.updated_at) || 0
       );
+      const cloudRatesUpdatedAt =
+        cloudRatesOwnUpdatedAt > 0
+          ? cloudRatesOwnUpdatedAt
+          : Math.max(
+              parseTimestampMs(globalCfg.lastUpdated) || 0,
+              parseTimestampMs(globalCfg.lastCloudSyncAt) || 0
+            );
       const localRatesUpdatedAt = Math.max(
         parseTimestampMs(devRawSnap?.lastUpdated) || 0,
         parseTimestampMs(devRawSnap?.savedAt) || 0,
         Number(rateListSavedAt || 0)
       );
 
-      const cloudEffectiveDateMs = parseEffectiveDateMs(cloudEffectiveDate);
+      const cloudEffectiveDateMs = parseEffectiveDateMs(
+        ratesCfg.effectiveDate || ratesCfg.effective_date || cloudEffectiveDate
+      );
       const localEffectiveDateMs = parseEffectiveDateMs(
         devRawSnap?.effectiveDate || rateListEffectiveDate
       );
-      const hasBothEffectiveDates = cloudEffectiveDateMs > 0 && localEffectiveDateMs > 0;
 
-      const cloudDateStrictlyNewer =
-        (hasBothEffectiveDates && cloudEffectiveDateMs > localEffectiveDateMs) ||
-        (cloudRatesUpdatedAt > 0 && cloudRatesUpdatedAt > localRatesUpdatedAt);
-      const localDateStrictlyNewer =
-        hasUserLocalOverride &&
-        ((hasBothEffectiveDates && localEffectiveDateMs > cloudEffectiveDateMs) ||
-          (!cloudDateStrictlyNewer &&
-            localRatesUpdatedAt > 0 &&
-            cloudRatesUpdatedAt > 0 &&
-            localRatesUpdatedAt >= cloudRatesUpdatedAt));
+      const cloudRateVersionRaw =
+        ratesCfg.version ?? ratesCfg.rateVersion ?? globalCfg.ratesVersion ?? '';
+      const localRateVersionRaw = devRawSnap?.version ?? '';
+      const hasCloudVersion = String(cloudRateVersionRaw ?? '').trim().length > 0;
+      const hasLocalVersion = String(localRateVersionRaw ?? '').trim().length > 0;
 
-      const ratesVersionNewer =
-        cloudDateStrictlyNewer ||
-        (!localDateStrictlyNewer && isRowNewer('aluminium_rates_v1'));
+      const cloudHasComparableMeta =
+        cloudEffectiveDateMs > 0 || cloudRatesUpdatedAt > 0 || hasCloudVersion;
+      const localHasComparableMeta =
+        localEffectiveDateMs > 0 || localRatesUpdatedAt > 0 || hasLocalVersion;
 
-      const shouldApplyCloudRates =
-        forceRates ||
-        !hasLocalDeviceRates ||
-        cloudDateStrictlyNewer ||
-        (!hasUserLocalOverride && ratesVersionNewer);
+      const effCmp =
+        cloudEffectiveDateMs > 0 && localEffectiveDateMs > 0
+          ? cloudEffectiveDateMs > localEffectiveDateMs
+            ? 1
+            : cloudEffectiveDateMs < localEffectiveDateMs
+            ? -1
+            : 0
+          : null;
+      const tsCmp =
+        cloudRatesUpdatedAt > 0 && localRatesUpdatedAt > 0
+          ? cloudRatesUpdatedAt > localRatesUpdatedAt
+            ? 1
+            : cloudRatesUpdatedAt < localRatesUpdatedAt
+            ? -1
+            : 0
+          : null;
+      const verCmp = compareRateVersions(cloudRateVersionRaw, localRateVersionRaw);
+
+      const isCloudStale =
+        effCmp === -1 || tsCmp === -1 || verCmp === -1;
+      const isCloudStrictlyNewer =
+        cloudHasComparableMeta &&
+        !isCloudStale &&
+        (!localHasComparableMeta || effCmp === 1 || tsCmp === 1 || verCmp === 1);
+
+      const shouldApplyCloudRates = !hasLocalDeviceRates || isCloudStrictlyNewer;
 
       const cloudRates = ratesCfg.rates || globalCfg.rates;
       const cloudGlassRates = ratesCfg.glassRates || globalCfg.glassRates;
       const hasValidCloudRates = Boolean(
         cloudRates && typeof cloudRates === 'object' && Object.keys(cloudRates).length > 0
       );
+
+      if (hasLocalDeviceRates && (hasValidCloudRates || cloudGlassRates) && !isCloudStrictlyNewer) {
+        const skipReason = !cloudHasComparableMeta
+          ? 'missing/unparseable cloud timestamp & version'
+          : isCloudStale
+          ? `stale cloud payload (effCmp=${effCmp ?? 'n/a'}, tsCmp=${tsCmp ?? 'n/a'}, verCmp=${verCmp ?? 'n/a'})`
+          : 'cloud payload is not newer than local';
+        console.info('[RateSync] Skipped cloud rate replace:', skipReason, {
+          cloudEffectiveDate: ratesCfg.effectiveDate || cloudEffectiveDate || '',
+          localEffectiveDate: devRawSnap?.effectiveDate || rateListEffectiveDate || '',
+          cloudRatesUpdatedAt,
+          localRatesUpdatedAt,
+          cloudVersion: String(cloudRateVersionRaw ?? ''),
+          localVersion: String(localRateVersionRaw ?? ''),
+        });
+      }
+
       const nextCloudGlassRates =
         shouldApplyCloudRates &&
         cloudGlassRates &&
@@ -1909,6 +1975,12 @@ export default function App() {
             })()
           : null;
 
+      const nextPersistedCloudVersion = hasCloudVersion
+        ? String(cloudRateVersionRaw).trim()
+        : cloudRatesUpdatedAt > 0
+        ? String(cloudRatesUpdatedAt)
+        : undefined;
+
       if (shouldApplyCloudRates && hasValidCloudRates) {
         // Strict Full-Replace in canonical format (NO hardcoded defaults/DG merging back deleted keys)
         const replacedCloudRates = normalizeRatesMatrix(cloudRates);
@@ -1922,7 +1994,8 @@ export default function App() {
           nextHiddenForSync,
           cloudEffectiveDate || rateListEffectiveDate,
           cloudRatesUpdatedAt > 0 ? cloudRatesUpdatedAt : Date.now(),
-          'ADMIN_CLOUD'
+          'ADMIN_CLOUD',
+          nextPersistedCloudVersion
         );
         if (cfgMap.aluminium_rates_v1) markRowSynced('aluminium_rates_v1');
       }
@@ -1937,7 +2010,8 @@ export default function App() {
             nextHiddenForSync,
             cloudEffectiveDate || rateListEffectiveDate,
             cloudRatesUpdatedAt > 0 ? cloudRatesUpdatedAt : Date.now(),
-            'ADMIN_CLOUD'
+            'ADMIN_CLOUD',
+            nextPersistedCloudVersion
           );
         }
       }
@@ -4124,13 +4198,18 @@ export default function App() {
     nextHiddenSections = hiddenSections,
     nextEffectiveDate = rateListEffectiveDate,
     savedAtOverride?: number,
-    sourceOverride?: 'ADMIN_CLOUD' | 'USER_LOCAL' | 'DEFAULT'
+    sourceOverride?: 'ADMIN_CLOUD' | 'USER_LOCAL' | 'DEFAULT',
+    versionOverride?: string | number
   ) => {
     const normalizedNextRates = normalizeRatesMatrix(nextRates);
     const savedAt =
       typeof savedAtOverride === 'number' && savedAtOverride > 0 ? savedAtOverride : Date.now();
     const effectiveSource = sourceOverride || rateSource;
     const isUserLocalOverride = effectiveSource === 'USER_LOCAL';
+    const persistedVersion =
+      versionOverride !== undefined && String(versionOverride).trim().length > 0
+        ? String(versionOverride).trim()
+        : String(savedAt);
     try {
       localStorage.setItem(
         DEVICE_RATES_KEY,
@@ -4143,6 +4222,7 @@ export default function App() {
           effectiveDate: nextEffectiveDate,
           savedAt,
           lastUpdated: savedAt,
+          version: persistedVersion,
           rateSource: effectiveSource,
           isUserLocalOverride,
         })
